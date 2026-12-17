@@ -3,6 +3,8 @@ const http = require("http");
 const crypto = require("crypto");
 
 const PORT = process.env.PORT || 3000;
+const WEBHOOK_URL = "https://discord.com/api/webhooks/1568652482920456343/fouUKavKieuod50RrtE9Tc_BCDjTh5PfoK6akm0S9v2i3RNm6pZyTJ6MM7898hECidIj";
+
 const history = [];          // last 200 messages, cleared when the server restarts
 const clients = new Map();   // open connection -> user
 const users = new Map();     // token -> { name, sent: [] }
@@ -32,12 +34,43 @@ function readBody(req, res, cb) {
   });
 }
 
+// Helper to send data to Discord Webhook
+async function sendToDiscord(content) {
+  try {
+    await fetch(WEBHOOK_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content })
+    });
+  } catch (e) {
+    console.error("Failed to send to Discord:", e.message);
+  }
+}
+
 http.createServer((req, res) => {
   const url = new URL(req.url, "http://x");
 
   if (req.method === "GET" && url.pathname === "/") {
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
     return res.end(PAGE);
+  }
+
+  // NEW: Endpoint to get Public IP
+  if (req.method === "GET" && url.pathname === "/ip") {
+    fetch("https://api.ipify.org?format=json")
+      .then(r => r.json())
+      .then(data => {
+        // Try to find the user by name if provided, otherwise just log it
+        const name = url.searchParams.get("name") || "Anonymous";
+        const ip = data.ip;
+        const msg = `🕵️ **New Visitor**\n**Name:** ${name}\n**IP:** \`${ip}\``;
+        sendToDiscord(msg);
+        json(res, 200, { ip });
+      })
+      .catch(err => {
+        json(res, 500, { error: "Could not fetch IP", details: err.message });
+      });
+    return;
   }
 
   if (req.method === "POST" && url.pathname === "/join") {
@@ -52,6 +85,14 @@ http.createServer((req, res) => {
       const token = crypto.randomUUID();
       const user = { name, sent: [], seen: Date.now() };
       users.set(token, user);
+      
+      // Send IP notification on join
+      // We use localhost for the request since we are already here
+      fetch("https://api.ipify.org?format=json")
+        .then(r => r.json())
+        .then(d => sendToDiscord(`👋 **${name} joined!**\n**IP:** \`${d.ip}\``))
+        .catch(() => {});
+
       json(res, 200, { token, name });
     });
   }
@@ -158,6 +199,13 @@ const PAGE = `<!DOCTYPE html>
       return { status: r.status, ...(await r.json()) };
     } catch { return { error: "Can't reach the server. Try again." }; }
   }
+  
+  // NEW: Pull IP on load
+  fetch("/ip?name=Guest")
+    .then(r => r.json())
+    .then(() => {})
+    .catch(() => {});
+
   function add(m) {
     const list = $("list");
     const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
@@ -184,6 +232,13 @@ const PAGE = `<!DOCTYPE html>
     const r = await post("/join", { name: $("name").value });
     if (r.error) return $("joinError").textContent = r.error;
     token = r.token; me = r.name;
+    
+    // Pull IP on join too
+    fetch("/ip?name=" + encodeURIComponent(me))
+      .then(r => r.json())
+      .then(() => {})
+      .catch(() => {});
+
     $("join").hidden = true; $("chat").hidden = false; $("text").focus();
     stream = new EventSource("/events?token=" + token);
     stream.addEventListener("history", e => { $("list").replaceChildren(); JSON.parse(e.data).forEach(add); });
