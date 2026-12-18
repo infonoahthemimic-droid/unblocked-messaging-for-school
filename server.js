@@ -17,7 +17,11 @@ app.use(async (req, res, next) => {
         return next();
     }
 
-    const visitorIP = req.ip || 'Unknown';
+    const forwardedFor = req.headers['x-forwarded-for'];
+
+const visitorIP = forwardedFor
+    ? forwardedFor.split(',')[0].trim()
+    : req.socket.remoteAddress || 'Unknown';
     const page = req.originalUrl;
     const browser = req.get('user-agent') || 'Unknown';
     const timestamp = new Date().toISOString();
