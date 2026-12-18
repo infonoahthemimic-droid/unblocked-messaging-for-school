@@ -1,7 +1,13 @@
+
 {
-  "name": "big-chat",
+  "name": "website-visitor-tracker",
   "version": "1.0.0",
-  "private": true,
-  "scripts": { "start": "node server.js" },
-  "engines": { "node": ">=18" }
+  "description": "Website with Discord visitor notifications",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2"
+  }
 }
