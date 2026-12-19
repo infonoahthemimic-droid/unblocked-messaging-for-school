@@ -6,6 +6,7 @@ const PORT = process.env.PORT || 3000;
 const history = [];          // last 200 messages, cleared when the server restarts
 const clients = new Map();   // open connection -> user
 const users = new Map();     // token -> { name, sent: [] }
+let share = null;            // { user } while someone is sharing their screen
 
 const clean = (s, max) =>
   String(s ?? "").replace(/[\p{Cc}\p{Cf}]/gu, "").trim().slice(0, max);
@@ -25,6 +26,14 @@ function leaveVoice(user) {
   if (!user.voice) return;
   user.voice = false;
   send("voice", voiceList());
+}
+function shareInfo() {
+  return share ? { id: share.user.id, name: share.user.name } : null;
+}
+function stopShare(user) {
+  if (!share || share.user !== user) return;
+  share = null;
+  send("share", null);
 }
 function online() {
   send("online", new Set(clients.values()).size);
@@ -78,12 +87,13 @@ http.createServer((req, res) => {
     });
     res.write(`event: history\ndata: ${JSON.stringify(history)}\n\n`);
     res.write(`event: voice\ndata: ${JSON.stringify(voiceList())}\n\n`);
+    res.write(`event: share\ndata: ${JSON.stringify(shareInfo())}\n\n`);
     clients.set(res, user);
     online();
     res.on("close", () => {
       clients.delete(res);
       user.seen = Date.now();
-      if (![...clients.values()].includes(user)) leaveVoice(user);
+      if (![...clients.values()].includes(user)) { leaveVoice(user); stopShare(user); }
       online();
     });
     return;
@@ -149,6 +159,34 @@ http.createServer((req, res) => {
     });
   }
 
+  if (req.method === "POST" && url.pathname.startsWith("/share/")) {
+    return readBody(req, res, b => {
+      const user = users.get(b.token);
+      if (!user) return json(res, 401, { error: "Please pick your name again." });
+      user.seen = Date.now();
+      if (url.pathname === "/share/start") {
+        if (share && share.user !== user)
+          return json(res, 409, { error: share.user.name + " is already sharing their screen." });
+        share = { user };
+        send("share", shareInfo());
+        return json(res, 200, { ok: true });
+      }
+      if (url.pathname === "/share/stop") {
+        stopShare(user);
+        return json(res, 200, { ok: true });
+      }
+      if (url.pathname === "/share/signal") {
+        // Only messages between the sharer and a viewer are passed along.
+        const target = [...users.values()].find(u => u.id === b.to);
+        if (!share || !target || (share.user !== user && share.user !== target))
+          return json(res, 404, { error: "Not sharing" });
+        sendTo(target, "sharesig", { from: user.id, data: b.data });
+        return json(res, 200, { ok: true });
+      }
+      json(res, 404, { error: "Not found" });
+    });
+  }
+
   json(res, 404, { error: "Not found" });
 }).listen(PORT, () => console.log(`Chat running at http://localhost:${PORT}`));
 
@@ -199,6 +237,10 @@ const PAGE = `<!DOCTYPE html>
   #voicebar button { padding: 8px 12px; font-size: 14px; }
   #voicebar .alt { background: #3a3550; }
   #voicebar .leave { background: #d94b64; }
+  #voicebar .watch { background: #2f9e6e; }
+  #screen { background: #000; border-radius: 12px; margin-bottom: 8px; overflow: hidden; position: relative; }
+  #screen video { display: block; width: 100%; max-height: 50dvh; object-fit: contain; }
+  #screen button { position: absolute; top: 8px; right: 8px; padding: 6px 12px; font-size: 13px; background: rgba(0,0,0,.6); }
   #voicenames { color: #5ee0a0; flex: 1; min-width: 120px; }
 </style>
 <div id="join">
@@ -216,8 +258,12 @@ const PAGE = `<!DOCTYPE html>
     <button id="vjoin">🎙 Join voice</button>
     <button id="vmute" class="alt" hidden>Mute</button>
     <button id="vleave" class="leave" hidden>Leave voice</button>
+    <button id="sshare" class="alt">🖥 Share screen</button>
+    <button id="sstop" class="leave" hidden>Stop sharing</button>
+    <button id="swatch" class="watch" hidden>Watch</button>
     <span id="voicenames"></span>
   </div>
+  <div id="screen" hidden><video id="screenVideo" autoplay playsinline controls></video><button id="swatchStop">Stop watching</button></div>
   <div id="audios" hidden></div>
   <div id="list"></div>
   <div class="error" id="chatError"></div>
@@ -232,7 +278,7 @@ const PAGE = `<!DOCTYPE html>
 <div id="zoom" hidden><img alt=""></div>
 <script>
   const $ = id => document.getElementById(id);
-  let token, me, myId, stream, voice = null, voiceUsers = [];
+  let token, me, myId, stream, voice = null, voiceUsers = [], share = null, sharing = null, watching = null;
 
   async function post(path, body) {
     try {
@@ -264,7 +310,7 @@ const PAGE = `<!DOCTYPE html>
     if (atBottom || m.name === me) list.scrollTop = list.scrollHeight;
   }
   function kick(msg) {
-    stopVoice();
+    stopVoice(); stopShare(); stopWatching();
     stream?.close();
     $("chat").hidden = true;
     $("join").hidden = false;
@@ -282,6 +328,8 @@ const PAGE = `<!DOCTYPE html>
     stream.addEventListener("online", e => $("online").textContent = "● " + e.data + " online");
     stream.addEventListener("voice", e => { voiceUsers = JSON.parse(e.data); renderVoice(); });
     stream.addEventListener("signal", e => onSignal(JSON.parse(e.data)));
+    stream.addEventListener("share", e => { share = JSON.parse(e.data); renderShare(); });
+    stream.addEventListener("sharesig", e => onShareSig(JSON.parse(e.data)));
     stream.onerror = () => { if (stream.readyState === 2) kick("You got disconnected. Pick your name again."); };
   };
   // ---- Voice chat (WebRTC mesh: everyone connects directly to everyone) ----
@@ -413,6 +461,127 @@ const PAGE = `<!DOCTYPE html>
     const f = [...e.clipboardData.files].find(f => f.type.startsWith("image/"));
     if (f) { e.preventDefault(); pickImage(f); }
   });
+
+  // ---- Screen sharing: the sharer sends video straight to each viewer ----
+  const MAX_VIEWERS = 6;
+  const shareSig = (to, data) => post("/share/signal", { token, to, data });
+
+  function renderShare() {
+    if (watching && (!share || share.id !== watching.id)) stopWatching(true);
+    const mine = !!sharing, other = share && share.id !== myId;
+    $("sshare").hidden = mine || !navigator.mediaDevices?.getDisplayMedia;
+    $("sshare").disabled = !!other;
+    $("sstop").hidden = !mine;
+    $("swatch").hidden = !other || !!watching;
+    $("swatch").textContent = other ? "Watch " + share.name + "'s screen" : "Watch";
+    $("screen").hidden = !watching;
+  }
+  function makeViewerPc(id) {
+    const pc = new RTCPeerConnection(ICE);
+    const v = { pc, queue: [] };
+    pc.onicecandidate = e => { if (e.candidate) shareSig(id, { candidate: e.candidate }); };
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === "failed" || pc.connectionState === "closed") dropViewer(id);
+    };
+    sharing.viewers.set(id, v);
+    return v;
+  }
+  function dropViewer(id) {
+    const v = sharing?.viewers.get(id);
+    if (!v) return;
+    v.pc.close();
+    sharing.viewers.delete(id);
+  }
+  async function startShare() {
+    if (sharing) return;
+    let display;
+    try {
+      display = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 30 }, audio: true });
+    } catch { return; }   // they cancelled the picker
+    const r = await post("/share/start", { token });
+    if (r.error) { display.getTracks().forEach(t => t.stop()); return $("chatError").textContent = r.error; }
+    $("chatError").textContent = "";
+    sharing = { stream: display, viewers: new Map() };
+    const vt = display.getVideoTracks()[0];
+    try { vt.contentHint = "detail"; } catch {}
+    vt.onended = stopShare;   // the browser's own "Stop sharing" button
+    renderShare();
+  }
+  function stopShare() {
+    if (!sharing) return;
+    for (const id of [...sharing.viewers.keys()]) dropViewer(id);
+    sharing.stream.getTracks().forEach(t => { t.onended = null; t.stop(); });
+    sharing = null;
+    post("/share/stop", { token });
+    renderShare();
+  }
+  function watch() {
+    if (watching || !share || share.id === myId) return;
+    const id = share.id, pc = new RTCPeerConnection(ICE);
+    watching = { id, pc, queue: [] };
+    pc.onicecandidate = e => { if (e.candidate) shareSig(id, { candidate: e.candidate }); };
+    pc.ontrack = e => {
+      const v = $("screenVideo");
+      if (!v.srcObject) v.srcObject = e.streams[0];
+      v.play().catch(() => {});
+    };
+    pc.onconnectionstatechange = () => { if (pc.connectionState === "failed") $("chatError").textContent = "Couldn't connect to the screen share (strict network?)."; };
+    shareSig(id, { watch: true });
+    renderShare();
+  }
+  function stopWatching(fromServer) {
+    if (!watching) return;
+    if (!fromServer) shareSig(watching.id, { stop: true });
+    watching.pc.close();
+    watching = null;
+    $("screenVideo").srcObject = null;
+    renderShare();
+  }
+  async function onShareSig(m) {
+    const d = m.data;
+    try {
+      if (sharing) {                                   // I'm the sharer; m.from is a viewer
+        if (d.watch) {
+          if (sharing.viewers.size >= MAX_VIEWERS) return shareSig(m.from, { full: true });
+          dropViewer(m.from);
+          const v = makeViewerPc(m.from);
+          sharing.stream.getTracks().forEach(t => v.pc.addTrack(t, sharing.stream));
+          await v.pc.setLocalDescription(await v.pc.createOffer());
+          for (const s of v.pc.getSenders()) {
+            if (s.track?.kind !== "video") continue;
+            const p = s.getParameters();
+            if (p.encodings?.length) { p.encodings[0].maxBitrate = 2500000; s.setParameters(p).catch(() => {}); }
+          }
+          shareSig(m.from, { sdp: v.pc.localDescription });
+        } else if (d.stop) dropViewer(m.from);
+        else {
+          const v = sharing.viewers.get(m.from);
+          if (!v) return;
+          if (d.sdp) {
+            await v.pc.setRemoteDescription(d.sdp);
+            for (const c of v.queue.splice(0)) await v.pc.addIceCandidate(c);
+          } else if (d.candidate) {
+            if (v.pc.remoteDescription) await v.pc.addIceCandidate(d.candidate); else v.queue.push(d.candidate);
+          }
+        }
+      } else if (watching && m.from === watching.id) {  // I'm a viewer
+        if (d.full) { $("chatError").textContent = "That screen share is full right now."; stopWatching(true); }
+        else if (d.sdp) {
+          await watching.pc.setRemoteDescription(d.sdp);
+          for (const c of watching.queue.splice(0)) await watching.pc.addIceCandidate(c);
+          await watching.pc.setLocalDescription(await watching.pc.createAnswer());
+          shareSig(m.from, { sdp: watching.pc.localDescription });
+        } else if (d.candidate) {
+          if (watching.pc.remoteDescription) await watching.pc.addIceCandidate(d.candidate); else watching.queue.push(d.candidate);
+        }
+      }
+    } catch (err) { console.warn(err); }
+  }
+  $("sshare").onclick = startShare;
+  $("sstop").onclick = stopShare;
+  $("swatch").onclick = watch;
+  $("swatchStop").onclick = () => stopWatching();
+  renderShare();
 
   $("send").onsubmit = async e => {
     e.preventDefault();
