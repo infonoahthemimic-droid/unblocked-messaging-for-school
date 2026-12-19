@@ -141,23 +141,21 @@ async function init() {
     created_at timestamptz NOT NULL DEFAULT now())`);
   await q("CREATE INDEX IF NOT EXISTS dms_pair ON dms (from_id, to_id, id)");
   await q("CREATE INDEX IF NOT EXISTS dms_to ON dms (to_id, from_id, id)");
+  // Pictures in messages were removed as a safety measure: wipe any that were saved earlier.
+  for (const t of ["messages", "dms"])
+    await q(`UPDATE ${t} SET text = CASE WHEN text = '' THEN '[image removed]' ELSE text END, image = NULL WHERE image IS NOT NULL`);
   await q("DELETE FROM sessions WHERE created_at < now() - interval '60 days'");
   DUMMY_HASH = await hashPw("not-a-real-password");
-  const { rows } = await q(`SELECT username, avatar, text, image,
+  const { rows } = await q(`SELECT username, avatar, text,
     (extract(epoch from created_at) * 1000)::bigint AS t FROM messages ORDER BY id DESC LIMIT 200`);
   for (const r of rows.reverse()) {
     const m = { name: r.username, text: r.text, time: Number(r.t) };
     if (r.avatar) m.avatar = r.avatar;
-    if (r.image) m.image = r.image;
     history.push(m);
   }
 }
 
 // ---- friends, private messages and private calls ----
-const validImage = a =>
-  typeof a === "string" && a.length <= 300000 &&
-  /^data:image\/jpeg;base64,[A-Za-z0-9+\/]+={0,2}$/.test(a) &&
-  Buffer.from(a.slice(23, 31), "base64")[0] === 0xff;
 const pair = (x, y) => (x < y ? [x, y] : [y, x]);
 const isOn = u => [...clients.values()].includes(u);
 const calls = new Map();   // call id -> { id, a, b, state, timer }
@@ -356,14 +354,7 @@ const server = http.createServer((req, res) => {
       const user = await auth(b.token);
       if (!user) return json(res, 401, { error: "Please log in again." });
       const text = clean(b.text, 500);
-      let image = null;
-      if (b.image != null) {
-        const m = typeof b.image === "string" && /^data:image\/jpeg;base64,([A-Za-z0-9+\/]+={0,2})$/.exec(b.image);
-        if (!m || b.image.length > 300000 || Buffer.from(m[1].slice(0, 8), "base64")[0] !== 0xff)
-          return json(res, 400, { error: "That image didn't work. Try a different one." });
-        image = b.image;
-      }
-      if (!text && !image) return json(res, 400, { error: "Message is empty." });
+      if (!text) return json(res, 400, { error: "Message is empty." });
       const now = Date.now();
       user.seen = now;
       user.sent = user.sent.filter(t => now - t < 10000);
@@ -371,24 +362,15 @@ const server = http.createServer((req, res) => {
       user.sent.push(now);
       const msg = { name: user.name, text, time: now };
       if (user.avatar) msg.avatar = user.avatar;
-      if (image) msg.image = image;
-      const { rows } = await q("INSERT INTO messages (user_id, username, avatar, text, image) VALUES ($1, $2, $3, $4, $5) RETURNING id",
-        [user.id, user.name, msg.avatar || null, text, image]);
-      // Keep only the newest 2000 messages and the newest 20 pictures in the database.
+      const { rows } = await q("INSERT INTO messages (user_id, username, avatar, text) VALUES ($1, $2, $3, $4) RETURNING id",
+        [user.id, user.name, msg.avatar || null, text]);
+      // Keep only the newest 2000 messages in the database.
       q("DELETE FROM messages WHERE id <= $1::bigint - 2000", [rows[0].id]).catch(() => {});
-      if (image) q(`UPDATE messages SET image = NULL, text = CASE WHEN text = '' THEN '[image expired]' ELSE text END
-        WHERE image IS NOT NULL AND id NOT IN (SELECT id FROM messages WHERE image IS NOT NULL ORDER BY id DESC LIMIT 20)`).catch(() => {});
       history.push(msg);
       if (history.length > 200) history.shift();
-      // Only keep pictures for the 20 most recent image messages, to save memory.
-      let seen = 0;
-      for (let i = history.length - 1; i >= 0; i--) {
-        if (!history[i].image) continue;
-        if (++seen > 20) { delete history[i].image; history[i].text = history[i].text || "[image expired]"; }
-      }
       send("message", msg);
       json(res, 200, { ok: true });
-    }, 400000);
+    });
   }
 
   if (req.method === "POST" && url.pathname.startsWith("/voice/")) {
@@ -518,11 +500,11 @@ const server = http.createServer((req, res) => {
       if (!(await areFriends(user.id, other))) return json(res, 403, { error: "You can only message friends." });
       const both = "((from_id = $1 AND to_id = $2) OR (from_id = $2 AND to_id = $1))";
       if (act === "history") {
-        const { rows } = await q(`SELECT id, from_id, to_id, text, image, (extract(epoch from created_at) * 1000)::bigint AS t
+        const { rows } = await q(`SELECT id, from_id, to_id, text, (extract(epoch from created_at) * 1000)::bigint AS t
           FROM dms WHERE ${both} ORDER BY id DESC LIMIT 100`, [user.id, other]);
         await q("UPDATE dms SET seen = true WHERE to_id = $1 AND from_id = $2 AND NOT seen", [user.id, other]);
         return json(res, 200, { messages: rows.reverse().map(r => ({
-          id: r.id, from: r.from_id, to: r.to_id, text: r.text, image: r.image || undefined, time: Number(r.t) })) });
+          id: r.id, from: r.from_id, to: r.to_id, text: r.text, time: Number(r.t) })) });
       }
       if (act === "read") {
         await q("UPDATE dms SET seen = true WHERE to_id = $1 AND from_id = $2 AND NOT seen", [user.id, other]);
@@ -530,26 +512,20 @@ const server = http.createServer((req, res) => {
       }
       if (act !== "send") return json(res, 404, { error: "Not found" });
       const text = clean(b.text, 500);
-      if (b.image != null && !validImage(b.image)) return json(res, 400, { error: "That image didn't work. Try a different one." });
-      const image = b.image || null;
-      if (!text && !image) return json(res, 400, { error: "Message is empty." });
+      if (!text) return json(res, 400, { error: "Message is empty." });
       const now = Date.now();
       user.dmSent = (user.dmSent || []).filter(t => now - t < 10000);
       if (user.dmSent.length >= 8) return json(res, 429, { error: "Slow down a second." });
       user.dmSent.push(now);
-      const { rows } = await q("INSERT INTO dms (from_id, to_id, text, image) VALUES ($1, $2, $3, $4) RETURNING id", [user.id, other, text, image]);
+      const { rows } = await q("INSERT INTO dms (from_id, to_id, text) VALUES ($1, $2, $3) RETURNING id", [user.id, other, text]);
       const msg = { id: rows[0].id, from: user.id, to: other, text, time: now };
-      if (image) msg.image = image;
       sendTo(user, "dm", msg);
       const target = users.get(other);
       if (target) sendTo(target, "dm", msg);
-      // Keep the newest 1000 messages and newest 10 pictures per conversation.
+      // Keep the newest 1000 messages per conversation.
       q(`DELETE FROM dms WHERE id IN (SELECT id FROM dms WHERE ${both} ORDER BY id DESC OFFSET 1000)`, [user.id, other]).catch(() => {});
-      if (image) q(`UPDATE dms SET image = NULL, text = CASE WHEN text = '' THEN '[image expired]' ELSE text END
-        WHERE image IS NOT NULL AND ${both} AND id NOT IN (SELECT id FROM dms WHERE image IS NOT NULL AND ${both} ORDER BY id DESC LIMIT 10)`,
-        [user.id, other]).catch(() => {});
       json(res, 200, { ok: true });
-    }, 400000);
+    });
   }
 
   if (req.method === "POST" && url.pathname.startsWith("/call/")) {
@@ -663,6 +639,7 @@ const PAGE = `<!DOCTYPE html>
   #callbar { display: flex; align-items: center; gap: 10px; background: #1f3a2e; padding: 8px 12px; margin-top: 8px; border-radius: 12px; }
   #callbar button { padding: 6px 12px; font-size: 14px; }
   #callname { flex: 1; min-width: 0; }
+  #callscreen { margin-top: 8px; }
   #dialog, #incoming { position: fixed; inset: 0; background: rgba(0,0,0,.6); display: flex; align-items: center; justify-content: center; z-index: 30; }
   #incoming { z-index: 40; }
   #dialogBox, #incomingBox { background: #1d1a28; border-radius: 16px; padding: 24px; width: min(340px, 90vw); display: flex; flex-direction: column; gap: 12px; align-items: center; text-align: center; }
@@ -699,12 +676,6 @@ const PAGE = `<!DOCTYPE html>
   #myav { padding: 0; background: none; border-radius: 50%; margin-right: 10px; }
   header > div { display: flex; align-items: center; }
   #send .alt { background: #3a3550; padding: 12px 14px; }
-  .msg img { display: block; max-width: 100%; max-height: 300px; border-radius: 10px; margin-top: 6px; cursor: zoom-in; }
-  #preview { display: flex; align-items: center; gap: 10px; padding: 6px 4px; font-size: 14px; color: #aaa3bd; }
-  #preview img { height: 56px; border-radius: 8px; }
-  #preview button { padding: 6px 10px; background: #3a3550; font-size: 13px; }
-  #zoom { position: fixed; inset: 0; background: rgba(0,0,0,.85); display: flex; align-items: center; justify-content: center; cursor: zoom-out; z-index: 10; }
-  #zoom img { max-width: 95vw; max-height: 95vh; }
   #voicebar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 8px 12px; background: #1d1a28; border-radius: 12px; margin-bottom: 8px; font-size: 14px; }
   #voicebar button { padding: 8px 12px; font-size: 14px; }
   #voicebar .alt { background: #3a3550; }
@@ -726,12 +697,6 @@ const PAGE = `<!DOCTYPE html>
   #myav { padding: 0; background: none; border-radius: 50%; margin-right: 10px; }
   header > div { display: flex; align-items: center; }
   #send .alt { background: #3a3550; padding: 12px 14px; }
-  .msg img { display: block; max-width: 100%; max-height: 300px; border-radius: 10px; margin-top: 6px; cursor: zoom-in; }
-  #preview { display: flex; align-items: center; gap: 10px; padding: 6px 4px; font-size: 14px; color: #aaa3bd; }
-  #preview img { height: 56px; border-radius: 8px; }
-  #preview button { padding: 6px 10px; background: #3a3550; font-size: 13px; }
-  #zoom { position: fixed; inset: 0; background: rgba(0,0,0,.85); display: flex; align-items: center; justify-content: center; cursor: zoom-out; z-index: 10; }
-  #zoom img { max-width: 95vw; max-height: 95vh; }
   #voicebar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 8px 12px; background: #1d1a28; border-radius: 12px; margin-bottom: 8px; font-size: 14px; }
   #voicebar button { padding: 8px 12px; font-size: 14px; }
   #voicebar .alt { background: #3a3550; }
@@ -763,7 +728,8 @@ const PAGE = `<!DOCTYPE html>
   </aside>
   <div id="sbback" hidden></div>
   <div id="main">
-  <div id="callbar" hidden><span id="callav"></span><span id="callname"></span><button id="callmute" class="alt" type="button" hidden>Mute</button><button id="callhang" class="danger" type="button">Hang up</button></div>
+  <div id="callbar" hidden><span id="callav"></span><span id="callname"></span><button id="callshare" class="alt" type="button" hidden>🖥 Share screen</button><button id="callmute" class="alt" type="button" hidden>Mute</button><button id="callhang" class="danger" type="button">Hang up</button></div>
+  <div id="callscreen" class="screen" hidden><video id="callvideo" autoplay playsinline controls></video><span class="slabel" id="callscreenlabel"></span></div>
   <header><div><button id="menu" type="button" title="Friends">☰</button><button id="myav" type="button" title="Change your profile picture"></button><b>The Big Chat</b></div><div><span id="online"></span><button id="logout" type="button">Log out</button></div></header>
   <div id="voicebar">
     <button id="vjoin">🎙 Join voice</button>
@@ -780,10 +746,7 @@ const PAGE = `<!DOCTYPE html>
   <div id="list"></div>
   <div id="dmlist" hidden></div>
   <div class="error" id="chatError"></div>
-  <div id="preview" hidden><img id="previewImg" alt=""><button id="previewX" type="button">Remove</button></div>
   <form id="send">
-    <button class="alt" id="attach" type="button" title="Add a picture">📎</button>
-    <input id="file" type="file" accept="image/*" hidden>
     <input id="text" placeholder="Say something..." maxlength="500" autocomplete="off">
     <button>Send</button>
   </form>
@@ -793,10 +756,9 @@ const PAGE = `<!DOCTYPE html>
 <div id="incoming" hidden><div id="incomingBox"></div></div>
 <div id="toast" hidden></div>
 <input id="avfile2" type="file" accept="image/*" hidden>
-<div id="zoom" hidden><img alt=""></div>
 <script>
   const $ = id => document.getElementById(id);
-  let friendsData = { friends: [], incoming: [], outgoing: [] }, view = null, call = null, incomingCall = null, mode = "login", joinAvatar = null, myAvatar = null, token, me, myId, stream, voice = null, voiceUsers = [], share = [], sharing = null, watching = new Map();
+  let shareInit = false, friendsData = { friends: [], incoming: [], outgoing: [] }, view = null, call = null, incomingCall = null, mode = "login", joinAvatar = null, myAvatar = null, token, me, myId, stream, voice = null, voiceUsers = [], share = [], sharing = null, watching = new Map();
 
   async function post(path, body) {
     try {
@@ -851,13 +813,6 @@ const PAGE = `<!DOCTYPE html>
     el.append(av, box);
     box.append(meta);
     if (m.text) box.append(body);
-    if (m.image) {
-      const img = document.createElement("img");
-      img.src = m.image;
-      img.alt = "Picture from " + m.name;
-      img.onclick = () => { $("zoom").firstElementChild.src = m.image; $("zoom").hidden = false; };
-      box.append(img);
-    }
     list.append(el);
     while (list.children.length > 300) list.firstChild.remove();
     if (atBottom || m.name === me) list.scrollTop = list.scrollHeight;
@@ -925,13 +880,26 @@ const PAGE = `<!DOCTYPE html>
     if (t.status === 401) return kick("Your session expired. Please log in again.", true);
     if (t.error) return setTimeout(connect, 3000);
     stream?.close();
+    shareInit = false;
     stream = new EventSource("/events?ticket=" + t.ticket);
     stream.addEventListener("history", e => { $("list").replaceChildren(); JSON.parse(e.data).forEach(m => add(m)); });
     stream.addEventListener("message", e => add(JSON.parse(e.data)));
     stream.addEventListener("online", e => $("online").textContent = "● " + e.data + " online");
-    stream.addEventListener("voice", e => { voiceUsers = JSON.parse(e.data); renderVoice(); });
+    stream.addEventListener("voice", e => {
+      const next = JSON.parse(e.data);
+      if (voice) {                                   // hear it when someone joins or leaves the room you're in
+        const before = new Set(voiceUsers.map(u => u.id)), now = new Set(next.map(u => u.id));
+        if (next.some(u => !before.has(u.id) && u.id !== myId)) sfx("join");
+        else if (voiceUsers.some(u => !now.has(u.id) && u.id !== myId)) sfx("leave");
+      }
+      voiceUsers = next; renderVoice();
+    });
     stream.addEventListener("signal", e => onSignal(JSON.parse(e.data)));
-    stream.addEventListener("share", e => { share = JSON.parse(e.data) || []; renderShare(); });
+    stream.addEventListener("share", e => {
+      const next = JSON.parse(e.data) || [];
+      if (shareInit && next.some(n => !share.some(o => o.id === n.id))) sfx("share");
+      shareInit = true; share = next; renderShare();
+    });
     stream.addEventListener("sharesig", e => onShareSig(JSON.parse(e.data)));
     stream.addEventListener("friends", e => {
       friendsData = JSON.parse(e.data);
@@ -1058,6 +1026,7 @@ const PAGE = `<!DOCTYPE html>
     const r = await post("/voice/join", { token });
     if (r.error) { stopVoice(); return $("chatError").textContent = r.error; }
     $("chatError").textContent = "";
+    sfx("join");
     // Newcomer calls everyone already in voice.
     for (const peer of r.peers) {
       const p = getPeer(peer.id);
@@ -1068,6 +1037,7 @@ const PAGE = `<!DOCTYPE html>
   }
   function stopVoice() {
     if (!voice) return;
+    sfx("leave");
     for (const id of [...voice.peers.keys()]) closePeer(id);
     voice.stream.getTracks().forEach(t => t.stop());
     clearInterval(voice.timer);
@@ -1086,44 +1056,6 @@ const PAGE = `<!DOCTYPE html>
     $("vmute").textContent = track.enabled ? "Mute" : "Unmute";
   };
   renderVoice();
-
-  // ---- Pictures: shrunk and re-saved as JPEG in the browser before sending ----
-  let pendingImage = null;
-  $("zoom").onclick = () => $("zoom").hidden = true;
-  function setImage(dataUrl) {
-    pendingImage = dataUrl;
-    $("preview").hidden = !dataUrl;
-    if (dataUrl) $("previewImg").src = dataUrl;
-  }
-  async function shrink(file) {
-    const bmp = await createImageBitmap(file);
-    let side = 1280, q = 0.82;
-    for (let i = 0; i < 8; i++) {
-      const k = Math.min(1, side / Math.max(bmp.width, bmp.height));
-      const c = document.createElement("canvas");
-      c.width = Math.max(1, Math.round(bmp.width * k));
-      c.height = Math.max(1, Math.round(bmp.height * k));
-      const g = c.getContext("2d");
-      g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height);
-      g.drawImage(bmp, 0, 0, c.width, c.height);
-      const url = c.toDataURL("image/jpeg", q);
-      if (url.length < 280000) return url;
-      side *= 0.8; q = Math.max(0.5, q - 0.06);
-    }
-    throw new Error("too big");
-  }
-  async function pickImage(file) {
-    if (!file || !file.type.startsWith("image/")) return;
-    try { setImage(await shrink(file)); $("chatError").textContent = ""; }
-    catch { $("chatError").textContent = "Couldn't use that picture."; }
-  }
-  $("attach").onclick = () => $("file").click();
-  $("file").onchange = () => { pickImage($("file").files[0]); $("file").value = ""; };
-  $("previewX").onclick = () => setImage(null);
-  $("text").addEventListener("paste", e => {
-    const f = [...e.clipboardData.files].find(f => f.type.startsWith("image/"));
-    if (f) { e.preventDefault(); pickImage(f); }
-  });
 
   // ---- Screen sharing: each sharer sends video straight to each viewer ----
   // Messages are tagged r:"s" (from a sharer) or r:"v" (from a viewer), because
@@ -1261,16 +1193,39 @@ const PAGE = `<!DOCTYPE html>
 
   $("send").onsubmit = async e => {
     e.preventDefault();
-    const text = $("text").value, image = pendingImage;
-    if (!text.trim() && !image) return;
-    $("text").value = ""; setImage(null);
-    const r = view ? await post("/dm/send", { token, to: view, text, image })
-                   : await post("/message", { token, text, image });
+    const text = $("text").value;
+    if (!text.trim()) return;
+    $("text").value = "";
+    const r = view ? await post("/dm/send", { token, to: view, text })
+                   : await post("/message", { token, text });
     if (r.status === 401) return kick(r.error, true);
     $("chatError").textContent = r.error || "";
-    if (r.error) { if (!$("text").value) $("text").value = text; if (!pendingImage) setImage(image); }
+    if (r.error && !$("text").value) $("text").value = text;
   };
   // ---- Friends, private messages and private calls ----
+
+  // ---- Sound effects (made in the browser, no files) ----
+  let sfxCtx = null;
+  function sfx(kind) {
+    try {
+      sfxCtx = sfxCtx || new AudioContext();
+      sfxCtx.resume();
+      const t0 = sfxCtx.currentTime;
+      const notes = kind === "join" ? [[659.25, 0], [880, 0.1]]
+        : kind === "leave" ? [[880, 0], [587.33, 0.1]]
+        : [[523.25, 0], [659.25, 0.09], [783.99, 0.18], [1046.5, 0.27]];
+      for (const [f, d] of notes) {
+        const o = sfxCtx.createOscillator(), g = sfxCtx.createGain();
+        o.type = "sine"; o.frequency.value = f;
+        g.gain.setValueAtTime(0.0001, t0 + d);
+        g.gain.exponentialRampToValueAtTime(0.12, t0 + d + 0.015);
+        g.gain.exponentialRampToValueAtTime(0.0001, t0 + d + 0.18);
+        o.connect(g); g.connect(sfxCtx.destination);
+        o.start(t0 + d); o.stop(t0 + d + 0.2);
+      }
+    } catch {}
+  }
+
   const friendById = id => friendsData.friends.find(f => f.id === id);
   function mk(tag, cls, text) {
     const e = document.createElement(tag);
@@ -1358,7 +1313,6 @@ const PAGE = `<!DOCTYPE html>
     const f = dm && friendById(id);
     $("text").placeholder = dm ? "Message " + f.name : "Say something...";
     $("chatError").textContent = "";
-    setImage(null);
     if (dm) { f.unread = 0; loadDm(id); }
     else $("list").scrollTop = $("list").scrollHeight;
     renderSide();
@@ -1375,7 +1329,7 @@ const PAGE = `<!DOCTYPE html>
   function addDm(m) {
     const mine = m.from === myId, f = friendById(mine ? m.to : m.from);
     add({ name: mine ? me : (f ? f.name : "Friend"), avatar: mine ? myAvatar : (f && f.avatar),
-          text: m.text, image: m.image, time: m.time }, $("dmlist"));
+          text: m.text, time: m.time }, $("dmlist"));
   }
   function onDm(m) {
     const other = m.from === myId ? m.to : m.from, f = friendById(other);
@@ -1451,6 +1405,8 @@ const PAGE = `<!DOCTYPE html>
         : call.state === "connecting" ? "Connecting to " + call.peer.name + "…"
         : "In a call with " + call.peer.name + " · " + fmtTime((Date.now() - call.started) / 1000);
       $("callmute").hidden = call.state !== "active";
+      $("callshare").hidden = call.state !== "active" || !navigator.mediaDevices?.getDisplayMedia;
+      $("callshare").textContent = call.share ? "Stop sharing" : "🖥 Share screen";
       $("callhang").textContent = call.state === "calling" ? "Cancel" : "Hang up";
     }
     renderDmHead();
@@ -1465,10 +1421,14 @@ const PAGE = `<!DOCTYPE html>
   }
   function cleanupCall() {
     if (!call) return;
+    if (call.state === "active") sfx("leave");
+    call.share?.stream.getTracks().forEach(t => { t.onended = null; t.stop(); });
     call.pc?.close();
     call.stream.getTracks().forEach(t => t.stop());
     call.audio?.remove();
     call = null;
+    $("callvideo").srcObject = null;
+    $("callscreen").hidden = true;
     $("callmute").textContent = "Mute";
     renderCall();
   }
@@ -1490,23 +1450,68 @@ const PAGE = `<!DOCTYPE html>
     if (r.error) { cleanupCall(); return toast(r.error); }
     if (call && call.peer === f) call.id = r.id;
   }
+  function showRemoteScreen(on) {
+    if (!call) return;
+    const was = !$("callscreen").hidden;
+    $("callscreen").hidden = !on;
+    if (on) {
+      $("callscreenlabel").textContent = call.peer.name + " is sharing their screen";
+      if (!was) sfx("share");
+    }
+  }
+  function capVideo(pc) {
+    for (const s of pc.getSenders()) {
+      if (s.track?.kind !== "video") continue;
+      const p = s.getParameters();
+      if (p.encodings?.length) { p.encodings[0].maxBitrate = 2500000; s.setParameters(p).catch(() => {}); }
+    }
+  }
+  // The call connection can be changed while it is running (to add or remove a shared
+  // screen). Both sides may do that at once, so the caller wins any clash.
   function beginPc(isCaller) {
     const c = call, pc = new RTCPeerConnection(ICE);
-    c.pc = pc;
+    c.pc = pc; c.polite = !isCaller; c.negReady = false; c.making = false;
     c.stream.getTracks().forEach(t => pc.addTrack(t, c.stream));
     c.audio = document.createElement("audio");
     c.audio.autoplay = true;
     $("audios").append(c.audio);
-    pc.onicecandidate = e => { if (e.candidate) post("/call/signal", { token, id: c.id, data: { candidate: e.candidate } }); };
-    pc.ontrack = e => { c.audio.srcObject = e.streams[0]; c.audio.play().catch(() => {}); };
+    const sig = data => post("/call/signal", { token, id: c.id, data });
+    pc.onicecandidate = e => { if (e.candidate) sig({ candidate: e.candidate }); };
+    pc.ontrack = e => {
+      const st = e.streams[0];
+      if (e.track.kind === "video") {
+        $("callvideo").srcObject = st;
+        $("callvideo").play().catch(() => {});
+        e.track.onunmute = () => showRemoteScreen(true);
+        e.track.onmute = () => showRemoteScreen(false);
+        e.track.onended = () => showRemoteScreen(false);
+        st.onremovetrack = () => showRemoteScreen(false);
+        if (!e.track.muted) showRemoteScreen(true);
+      } else if (!c.voiceStream) {
+        c.voiceStream = st;
+        c.audio.srcObject = st;
+        c.audio.play().catch(() => {});
+      } else if (st !== c.voiceStream) {
+        $("callvideo").srcObject = st;          // the sound that comes with a shared screen
+      }
+    };
+    pc.onnegotiationneeded = async () => {
+      if (!c.negReady) return;
+      try {
+        c.making = true;
+        await pc.setLocalDescription(await pc.createOffer());
+        capVideo(pc);
+        sig({ sdp: pc.localDescription });
+      } catch (err) { console.warn(err); } finally { c.making = false; }
+    };
     pc.onconnectionstatechange = () => {
       if (call !== c) return;
-      if (pc.connectionState === "connected" && c.state !== "active") { c.state = "active"; c.started = Date.now(); renderCall(); }
+      if (pc.connectionState === "connected" && c.state !== "active") { c.state = "active"; c.started = Date.now(); sfx("join"); renderCall(); }
       if (pc.connectionState === "failed") { toast("Couldn't connect the call (strict network?)."); hangUp(); }
     };
     if (isCaller) (async () => {
       await pc.setLocalDescription(await pc.createOffer());
-      post("/call/signal", { token, id: c.id, data: { sdp: pc.localDescription } });
+      sig({ sdp: pc.localDescription });
     })();
   }
   async function onCallSig(m) {
@@ -1515,16 +1520,46 @@ const PAGE = `<!DOCTYPE html>
     const d = m.data, pc = c.pc;
     try {
       if (d.sdp) {
+        const clash = d.sdp.type === "offer" && (c.making || pc.signalingState !== "stable");
+        c.ignore = !c.polite && clash;
+        if (c.ignore) return;
         await pc.setRemoteDescription(d.sdp);
         for (const x of c.queue.splice(0)) await pc.addIceCandidate(x);
         if (d.sdp.type === "offer") {
           await pc.setLocalDescription(await pc.createAnswer());
           post("/call/signal", { token, id: c.id, data: { sdp: pc.localDescription } });
         }
+        c.negReady = true;
       } else if (d.candidate) {
-        if (pc.remoteDescription) await pc.addIceCandidate(d.candidate); else c.queue.push(d.candidate);
+        if (pc.remoteDescription) {
+          try { await pc.addIceCandidate(d.candidate); } catch (err) { if (!c.ignore) throw err; }
+        } else c.queue.push(d.candidate);
       }
     } catch (err) { console.warn(err); }
+  }
+  async function toggleCallShare() {
+    const c = call;
+    if (!c || c.state !== "active") return;
+    if (c.share) return stopCallShare();
+    let display;
+    try { display = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 30 }, audio: true }); }
+    catch { return; }                                // they cancelled the picker
+    if (call !== c) { display.getTracks().forEach(t => t.stop()); return; }
+    c.share = { stream: display, senders: display.getTracks().map(t => c.pc.addTrack(t, display)) };
+    const vt = display.getVideoTracks()[0];
+    try { vt.contentHint = "detail"; } catch {}
+    vt.onended = stopCallShare;                      // the browser's own "Stop sharing" button
+    sfx("share");
+    renderCall();
+  }
+  function stopCallShare() {
+    const c = call;
+    if (!c || !c.share) return;
+    const { stream, senders } = c.share;
+    c.share = null;
+    stream.getTracks().forEach(t => { t.onended = null; t.stop(); });
+    for (const s of senders) { try { c.pc.removeTrack(s); } catch {} }
+    renderCall();
   }
   function onCallEvent(e) {
     if (e.type === "incoming") {
@@ -1576,6 +1611,7 @@ const PAGE = `<!DOCTYPE html>
   }
   $("dmcall").onclick = () => { const f = view && friendById(view); if (f) startCall(f); };
   $("callhang").onclick = hangUp;
+  $("callshare").onclick = toggleCallShare;
   $("callmute").onclick = () => {
     const t = call?.stream.getAudioTracks()[0];
     if (!t) return;
