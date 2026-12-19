@@ -83,12 +83,12 @@ function json(res, code, body) {
   res.end(JSON.stringify(body));
 }
 
-function readBody(req, res, cb) {
+function readBody(req, res, cb, limit = 30000) {
   let raw = "";
 
   req.on("data", c => {
     raw += c;
-    if (raw.length > 30000) req.destroy();
+    if (raw.length > limit) req.destroy();
   });
 
   req.on("end", () => {
@@ -112,7 +112,7 @@ http.createServer((req, res) => {
   const url = new URL(req.url, "http://x");
 
   if (req.method === "GET" && url.pathname === "/") {
-    // Notify Discord once when someone opens the homepage.
+    // Notify Discord only for homepage visits.
     void notifyWebsiteVisit(req);
 
     res.writeHead(200, {
@@ -203,8 +203,26 @@ http.createServer((req, res) => {
       }
 
       const text = clean(b.text, 500);
+      let image = null;
 
-      if (!text) {
+      if (b.image != null) {
+        const m = typeof b.image === "string" &&
+          /^data:image\/jpeg;base64,([A-Za-z0-9+\/]+={0,2})$/.exec(b.image);
+
+        if (
+          !m ||
+          b.image.length > 300000 ||
+          Buffer.from(m[1].slice(0, 8), "base64")[0] !== 0xff
+        ) {
+          return json(res, 400, {
+            error: "That image didn't work. Try a different one."
+          });
+        }
+
+        image = b.image;
+      }
+
+      if (!text && !image) {
         return json(res, 400, { error: "Message is empty." });
       }
 
@@ -224,13 +242,27 @@ http.createServer((req, res) => {
         time: now
       };
 
+      if (image) msg.image = image;
+
       history.push(msg);
 
       if (history.length > 200) history.shift();
 
+      // Only keep pictures for the 20 most recent image messages.
+      let seen = 0;
+
+      for (let i = history.length - 1; i >= 0; i--) {
+        if (!history[i].image) continue;
+
+        if (++seen > 20) {
+          delete history[i].image;
+          history[i].text = history[i].text || "[image expired]";
+        }
+      }
+
       send("message", msg);
       json(res, 200, { ok: true });
-    });
+    }, 400000);
   }
 
   if (req.method === "POST" && url.pathname.startsWith("/voice/")) {
@@ -335,6 +367,13 @@ const PAGE = `<!DOCTYPE html>
   .msg.me { background: #3a2c78; align-self: flex-end; }
   .meta { font-size: 12px; color: #aaa3bd; margin-bottom: 2px; }
   #send { display: flex; gap: 8px; }
+  #send .alt { background: #3a3550; padding: 12px 14px; }
+  .msg img { display: block; max-width: 100%; max-height: 300px; border-radius: 10px; margin-top: 6px; cursor: zoom-in; }
+  #preview { display: flex; align-items: center; gap: 10px; padding: 6px 4px; font-size: 14px; color: #aaa3bd; }
+  #preview img { height: 56px; border-radius: 8px; }
+  #preview button { padding: 6px 10px; background: #3a3550; font-size: 13px; }
+  #zoom { position: fixed; inset: 0; background: rgba(0,0,0,.85); display: flex; align-items: center; justify-content: center; cursor: zoom-out; z-index: 10; }
+  #zoom img { max-width: 95vw; max-height: 95vh; }
   #voicebar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 8px 12px; background: #1d1a28; border-radius: 12px; margin-bottom: 8px; font-size: 14px; }
   #voicebar button { padding: 8px 12px; font-size: 14px; }
   #voicebar .alt { background: #3a3550; }
@@ -361,36 +400,77 @@ const PAGE = `<!DOCTYPE html>
   <div id="audios" hidden></div>
   <div id="list"></div>
   <div class="error" id="chatError"></div>
+  <div id="preview" hidden><img id="previewImg" alt=""><button id="previewX" type="button">Remove</button></div>
   <form id="send">
+    <button class="alt" id="attach" type="button" title="Add a picture">📎</button>
+    <input id="file" type="file" accept="image/*" hidden>
     <input id="text" placeholder="Say something..." maxlength="500" autocomplete="off">
     <button>Send</button>
   </form>
 </div>
+<div id="zoom" hidden><img alt=""></div>
 <script>
   const $ = id => document.getElementById(id);
   let token, me, myId, stream, voice = null, voiceUsers = [];
- 
+
   async function post(path, body) {
     try {
-      const r = await fetch(path, { method: "POST", body: JSON.stringify(body) });
+      const r = await fetch(path, {
+        method: "POST",
+        body: JSON.stringify(body)
+      });
+
       return { status: r.status, ...(await r.json()) };
-    } catch { return { error: "Can't reach the server. Try again." }; }
+    } catch {
+      return { error: "Can't reach the server. Try again." };
+    }
   }
+
   function add(m) {
     const list = $("list");
     const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+
     const el = document.createElement("div");
     el.className = "msg" + (m.name === me ? " me" : "");
+
     const meta = document.createElement("div");
     meta.className = "meta";
-    meta.textContent = m.name + " · " + new Date(m.time).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
+    meta.textContent = m.name + " · " +
+      new Date(m.time).toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit"
+      });
+
     const body = document.createElement("div");
     body.textContent = m.text;
-    el.append(meta, body);
+
+    el.append(meta);
+    if (m.text) el.append(body);
+
+    if (m.image) {
+      const img = document.createElement("img");
+      img.src = m.image;
+      img.alt = "Picture from " + m.name;
+
+      img.onclick = () => {
+        $("zoom").firstElementChild.src = m.image;
+        $("zoom").hidden = false;
+      };
+
+      el.append(img);
+    }
+
     list.append(el);
-    while (list.children.length > 300) list.firstChild.remove();
-    if (atBottom || m.name === me) list.scrollTop = list.scrollHeight;
+
+    while (list.children.length > 300) {
+      list.firstChild.remove();
+    }
+
+    if (atBottom || m.name === me) {
+      list.scrollTop = list.scrollHeight;
+    }
   }
+
   function kick(msg) {
     stopVoice();
     stream?.close();
@@ -398,121 +478,333 @@ const PAGE = `<!DOCTYPE html>
     $("join").hidden = false;
     $("joinError").textContent = msg;
   }
+
   $("joinForm").onsubmit = async e => {
     e.preventDefault();
+
     const r = await post("/join", { name: $("name").value });
-    if (r.error) return $("joinError").textContent = r.error;
-    token = r.token; me = r.name; myId = r.id;
-    $("join").hidden = true; $("chat").hidden = false; $("text").focus();
+
+    if (r.error) {
+      return $("joinError").textContent = r.error;
+    }
+
+    token = r.token;
+    me = r.name;
+    myId = r.id;
+
+    $("join").hidden = true;
+    $("chat").hidden = false;
+    $("text").focus();
+
     stream = new EventSource("/events?token=" + token);
-    stream.addEventListener("history", e => { $("list").replaceChildren(); JSON.parse(e.data).forEach(add); });
+
+    stream.addEventListener("history", e => {
+      $("list").replaceChildren();
+      JSON.parse(e.data).forEach(add);
+    });
+
     stream.addEventListener("message", e => add(JSON.parse(e.data)));
-    stream.addEventListener("online", e => $("online").textContent = "● " + e.data + " online");
-    stream.addEventListener("voice", e => { voiceUsers = JSON.parse(e.data); renderVoice(); });
+
+    stream.addEventListener("online", e => {
+      $("online").textContent = "● " + e.data + " online";
+    });
+
+    stream.addEventListener("voice", e => {
+      voiceUsers = JSON.parse(e.data);
+      renderVoice();
+    });
+
     stream.addEventListener("signal", e => onSignal(JSON.parse(e.data)));
-    stream.onerror = () => { if (stream.readyState === 2) kick("You got disconnected. Pick your name again."); };
+
+    stream.onerror = () => {
+      if (stream.readyState === 2) {
+        kick("You got disconnected. Pick your name again.");
+      }
+    };
   };
-  // ---- Voice chat (WebRTC mesh: everyone connects directly to everyone) ----
-  const ICE = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }, { urls: "stun:stun1.l.google.com:19302" }] };
- 
+
+  // ---- Voice chat (WebRTC mesh) ----
+  const ICE = {
+    iceServers: [
+      { urls: "stun:stun.l.google.com:19302" },
+      { urls: "stun:stun1.l.google.com:19302" }
+    ]
+  };
+
   function renderVoice() {
     const inVoice = !!voice;
+
     $("vjoin").hidden = inVoice;
     $("vmute").hidden = !inVoice;
     $("vleave").hidden = !inVoice;
+
     $("voicenames").textContent = voiceUsers.length
-      ? "In voice: " + voiceUsers.map(u => u.id === myId ? u.name + " (you)" : u.name).join(", ")
+      ? "In voice: " + voiceUsers.map(u =>
+          u.id === myId ? u.name + " (you)" : u.name
+        ).join(", ")
       : "Nobody in voice yet";
-    if (voice) for (const id of [...voice.peers.keys()])
-      if (!voiceUsers.some(u => u.id === id)) closePeer(id);
+
+    if (voice) {
+      for (const id of [...voice.peers.keys()]) {
+        if (!voiceUsers.some(u => u.id === id)) closePeer(id);
+      }
+    }
   }
+
   function signal(to, data) {
     return post("/voice/signal", { token, to, data });
   }
+
   function getPeer(id) {
     let p = voice.peers.get(id);
     if (p) return p;
+
     const pc = new RTCPeerConnection(ICE);
-    p = { pc, queue: [], audio: document.createElement("audio") };
+    p = {
+      pc,
+      queue: [],
+      audio: document.createElement("audio")
+    };
+
     p.audio.autoplay = true;
     $("audios").append(p.audio);
+
     voice.stream.getTracks().forEach(t => pc.addTrack(t, voice.stream));
-    pc.onicecandidate = e => { if (e.candidate) signal(id, { candidate: e.candidate }); };
-    pc.ontrack = e => { p.audio.srcObject = e.streams[0]; p.audio.play().catch(() => {}); };
-    pc.onconnectionstatechange = () => { if (pc.connectionState === "failed") $("chatError").textContent = "Couldn't connect audio with someone (strict network?)."; };
+
+    pc.onicecandidate = e => {
+      if (e.candidate) signal(id, { candidate: e.candidate });
+    };
+
+    pc.ontrack = e => {
+      p.audio.srcObject = e.streams[0];
+      p.audio.play().catch(() => {});
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === "failed") {
+        $("chatError").textContent =
+          "Couldn't connect audio with someone (strict network?).";
+      }
+    };
+
     voice.peers.set(id, p);
     return p;
   }
+
   function closePeer(id) {
     const p = voice?.peers.get(id);
     if (!p) return;
-    p.pc.close(); p.audio.remove();
+
+    p.pc.close();
+    p.audio.remove();
     voice.peers.delete(id);
   }
+
   async function onSignal(m) {
     if (!voice) return;
-    const p = getPeer(m.from), d = m.data;
+
+    const p = getPeer(m.from);
+    const d = m.data;
+
     try {
       if (d.sdp) {
         await p.pc.setRemoteDescription(d.sdp);
-        for (const c of p.queue.splice(0)) await p.pc.addIceCandidate(c);
+
+        for (const c of p.queue.splice(0)) {
+          await p.pc.addIceCandidate(c);
+        }
+
         if (d.sdp.type === "offer") {
           await p.pc.setLocalDescription(await p.pc.createAnswer());
           signal(m.from, { sdp: p.pc.localDescription });
         }
       } else if (d.candidate) {
-        if (p.pc.remoteDescription) await p.pc.addIceCandidate(d.candidate);
-        else p.queue.push(d.candidate);
+        if (p.pc.remoteDescription) {
+          await p.pc.addIceCandidate(d.candidate);
+        } else {
+          p.queue.push(d.candidate);
+        }
       }
-    } catch (err) { console.warn(err); }
+    } catch (err) {
+      console.warn(err);
+    }
   }
+
   async function startVoice() {
     if (voice) return;
-    if (!navigator.mediaDevices?.getUserMedia) return $("chatError").textContent = "Your browser can't do voice here.";
+
+    if (!navigator.mediaDevices?.getUserMedia) {
+      return $("chatError").textContent =
+        "Your browser can't do voice here.";
+    }
+
     let mic;
+
     try {
-      mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
-    } catch { return $("chatError").textContent = "Couldn't use your microphone. Allow access and try again."; }
+      mic = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true
+        }
+      });
+    } catch {
+      return $("chatError").textContent =
+        "Couldn't use your microphone. Allow access and try again.";
+    }
+
     voice = { stream: mic, peers: new Map() };
+
     const r = await post("/voice/join", { token });
-    if (r.error) { stopVoice(); return $("chatError").textContent = r.error; }
+
+    if (r.error) {
+      stopVoice();
+      return $("chatError").textContent = r.error;
+    }
+
     $("chatError").textContent = "";
-    // Newcomer calls everyone already in voice.
+
     for (const peer of r.peers) {
       const p = getPeer(peer.id);
+
       await p.pc.setLocalDescription(await p.pc.createOffer());
       signal(peer.id, { sdp: p.pc.localDescription });
     }
+
     renderVoice();
   }
+
   function stopVoice() {
     if (!voice) return;
-    for (const id of [...voice.peers.keys()]) closePeer(id);
+
+    for (const id of [...voice.peers.keys()]) {
+      closePeer(id);
+    }
+
     voice.stream.getTracks().forEach(t => t.stop());
     voice = null;
+
     $("vmute").textContent = "Mute";
+
     if (token) post("/voice/leave", { token });
+
     renderVoice();
   }
+
   $("vjoin").onclick = startVoice;
   $("vleave").onclick = stopVoice;
+
   $("vmute").onclick = () => {
     const track = voice?.stream.getAudioTracks()[0];
     if (!track) return;
+
     track.enabled = !track.enabled;
     $("vmute").textContent = track.enabled ? "Mute" : "Unmute";
   };
+
   renderVoice();
- 
+
+  // ---- Pictures ----
+  let pendingImage = null;
+
+  $("zoom").onclick = () => {
+    $("zoom").hidden = true;
+  };
+
+  function setImage(dataUrl) {
+    pendingImage = dataUrl;
+    $("preview").hidden = !dataUrl;
+
+    if (dataUrl) {
+      $("previewImg").src = dataUrl;
+    }
+  }
+
+  async function shrink(file) {
+    const bmp = await createImageBitmap(file);
+
+    let side = 1280;
+    let q = 0.82;
+
+    for (let i = 0; i < 8; i++) {
+      const k = Math.min(1, side / Math.max(bmp.width, bmp.height));
+
+      const c = document.createElement("canvas");
+      c.width = Math.max(1, Math.round(bmp.width * k));
+      c.height = Math.max(1, Math.round(bmp.height * k));
+
+      const g = c.getContext("2d");
+      g.fillStyle = "#fff";
+      g.fillRect(0, 0, c.width, c.height);
+      g.drawImage(bmp, 0, 0, c.width, c.height);
+
+      const url = c.toDataURL("image/jpeg", q);
+
+      if (url.length < 280000) {
+        bmp.close?.();
+        return url;
+      }
+
+      side *= 0.8;
+      q = Math.max(0.5, q - 0.06);
+    }
+
+    bmp.close?.();
+    throw new Error("too big");
+  }
+
+  async function pickImage(file) {
+    if (!file || !file.type.startsWith("image/")) return;
+
+    try {
+      setImage(await shrink(file));
+      $("chatError").textContent = "";
+    } catch {
+      $("chatError").textContent = "Couldn't use that picture.";
+    }
+  }
+
+  $("attach").onclick = () => $("file").click();
+
+  $("file").onchange = () => {
+    pickImage($("file").files[0]);
+    $("file").value = "";
+  };
+
+  $("previewX").onclick = () => setImage(null);
+
+  $("text").addEventListener("paste", e => {
+    const f = [...e.clipboardData.files].find(
+      f => f.type.startsWith("image/")
+    );
+
+    if (f) {
+      e.preventDefault();
+      pickImage(f);
+    }
+  });
+
   $("send").onsubmit = async e => {
     e.preventDefault();
+
     const text = $("text").value;
-    if (!text.trim()) return;
+    const image = pendingImage;
+
+    if (!text.trim() && !image) return;
+
     $("text").value = "";
-    const r = await post("/message", { token, text });
+    setImage(null);
+
+    const r = await post("/message", { token, text, image });
+
     if (r.status === 401) return kick(r.error);
+
     $("chatError").textContent = r.error || "";
-    if (r.error && !$("text").value) $("text").value = text;
+
+    if (r.error) {
+      if (!$("text").value) $("text").value = text;
+      if (!pendingImage) setImage(image);
+    }
   };
 </script>
 </html>`;
