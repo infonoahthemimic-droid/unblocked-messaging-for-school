@@ -1,11 +1,48 @@
 
-// The Big Chat: one public chat room. No dependencies.
-// Run with: node server.js
-
+// The Big Chat: one public chat room. No dependencies. Run with: node server.js
 const http = require("http");
 const crypto = require("crypto");
 
 const PORT = process.env.PORT || 3000;
+
+// Discord visitor notifications
+async function notifyWebsiteVisit(req) {
+  const webhook = process.env.DISCORD_WEBHOOK;
+  if (!webhook) return;
+
+  const forwardedFor = req.headers["x-forwarded-for"];
+  const ip =
+    (typeof forwardedFor === "string" && forwardedFor.split(",")[0].trim()) ||
+    req.socket.remoteAddress ||
+    "Unknown";
+
+  const userAgent = String(req.headers["user-agent"] || "Unknown").slice(0, 500);
+
+  try {
+    const response = await fetch(webhook, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        embeds: [{
+          title: "New website visit",
+          color: 0x8b6cff,
+          fields: [
+            { name: "IP address", value: ip.slice(0, 100), inline: true },
+            { name: "Time (UTC)", value: new Date().toISOString(), inline: true },
+            { name: "Browser", value: userAgent, inline: false }
+          ]
+        }]
+      })
+    });
+
+    if (!response.ok) {
+      console.error("Discord notification failed:", response.status);
+    }
+  } catch (error) {
+    console.error("Discord notification error:", error.message);
+  }
+}
+
 const history = [];
 const clients = new Map();
 const users = new Map();
@@ -16,6 +53,25 @@ const clean = (s, max) =>
 function send(event, data) {
   const line = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
   for (const res of clients.keys()) res.write(line);
+}
+
+function voiceList() {
+  return [...users.values()]
+    .filter(u => u.voice)
+    .map(u => ({ id: u.id, name: u.name }));
+}
+
+function sendTo(user, event, data) {
+  const line = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const [res, u] of clients) {
+    if (u === user) res.write(line);
+  }
+}
+
+function leaveVoice(user) {
+  if (!user.voice) return;
+  user.voice = false;
+  send("voice", voiceList());
 }
 
 function online() {
@@ -29,13 +85,15 @@ function json(res, code, body) {
 
 function readBody(req, res, cb) {
   let raw = "";
+
   req.on("data", c => {
     raw += c;
-    if (raw.length > 5000) req.destroy();
+    if (raw.length > 30000) req.destroy();
   });
 
   req.on("end", () => {
     let b;
+
     try {
       b = JSON.parse(raw);
     } catch {
@@ -50,92 +108,20 @@ function readBody(req, res, cb) {
   });
 }
 
-// DISCORD VISITOR TRACKER
-async function notifyWebsiteVisit(req, url) {
-  if (
-    req.method !== "GET" ||
-    url.pathname !== "/" ||
-    !process.env.DISCORD_WEBHOOK
-  ) {
-    return;
-  }
-
-  const forwardedFor = req.headers["x-forwarded-for"];
-
-  const visitorIP = forwardedFor
-    ? String(forwardedFor).split(",")[0].trim()
-    : req.socket.remoteAddress || "Unknown";
-
-  const userAgent = String(
-    req.headers["user-agent"] || "Unknown"
-  ).slice(0, 1024);
-
-  const payload = {
-    embeds: [{
-      title: "🌐 New Big Chat Visitor",
-      color: 5793266,
-      fields: [
-        {
-          name: "📍 IP Address",
-          value: visitorIP.slice(0, 1024),
-          inline: true
-        },
-        {
-          name: "📄 Page Visited",
-          value: url.pathname,
-          inline: true
-        },
-        {
-          name: "💻 Browser / Device",
-          value: userAgent,
-          inline: false
-        }
-      ],
-      timestamp: new Date().toISOString(),
-      footer: {
-        text: "The Big Chat Visitor Tracker"
-      }
-    }],
-    allowed_mentions: {
-      parse: []
-    }
-  };
-
-  // Send notification without delaying the website.
-  fetch(process.env.DISCORD_WEBHOOK, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify(payload)
-  }).then(response => {
-    if (!response.ok) {
-      console.error(
-        "Discord notification failed:",
-        response.status
-      );
-    }
-  }).catch(error => {
-    console.error("Discord error:", error.message);
-  });
-}
-
-// MAIN SERVER
 http.createServer((req, res) => {
   const url = new URL(req.url, "http://x");
 
-  // Automatically notify Discord when someone opens the homepage.
-  notifyWebsiteVisit(req, url);
-
-  // HOMEPAGE
   if (req.method === "GET" && url.pathname === "/") {
+    // Notify Discord once when someone opens the homepage.
+    void notifyWebsiteVisit(req);
+
     res.writeHead(200, {
       "Content-Type": "text/html; charset=utf-8"
     });
+
     return res.end(PAGE);
   }
 
-  // JOIN CHAT
   if (req.method === "POST" && url.pathname === "/join") {
     return readBody(req, res, b => {
       const name = clean(b.name, 24);
@@ -157,37 +143,28 @@ http.createServer((req, res) => {
       }
 
       if (users.size > 5000) {
-        return json(res, 503, {
-          error: "The chat is full."
-        });
+        return json(res, 503, { error: "The chat is full." });
       }
 
       const token = crypto.randomUUID();
 
       const user = {
+        id: crypto.randomUUID().slice(0, 8),
         name,
         sent: [],
-        seen: Date.now()
+        seen: Date.now(),
+        voice: false
       };
 
       users.set(token, user);
-
-      json(res, 200, {
-        token,
-        name
-      });
+      json(res, 200, { token, name, id: user.id });
     });
   }
 
-  // LIVE CHAT CONNECTION
   if (req.method === "GET" && url.pathname === "/events") {
     const user = users.get(url.searchParams.get("token"));
 
-    if (!user) {
-      return json(res, 401, {
-        error: "Join first"
-      });
-    }
+    if (!user) return json(res, 401, { error: "Join first" });
 
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
@@ -195,9 +172,8 @@ http.createServer((req, res) => {
       "X-Accel-Buffering": "no"
     });
 
-    res.write(
-      `event: history\ndata: ${JSON.stringify(history)}\n\n`
-    );
+    res.write(`event: history\ndata: ${JSON.stringify(history)}\n\n`);
+    res.write(`event: voice\ndata: ${JSON.stringify(voiceList())}\n\n`);
 
     clients.set(res, user);
     online();
@@ -205,13 +181,17 @@ http.createServer((req, res) => {
     res.on("close", () => {
       clients.delete(res);
       user.seen = Date.now();
+
+      if (![...clients.values()].includes(user)) {
+        leaveVoice(user);
+      }
+
       online();
     });
 
     return;
   }
 
-  // SEND MESSAGE
   if (req.method === "POST" && url.pathname === "/message") {
     return readBody(req, res, b => {
       const user = users.get(b.token);
@@ -225,20 +205,15 @@ http.createServer((req, res) => {
       const text = clean(b.text, 500);
 
       if (!text) {
-        return json(res, 400, {
-          error: "Message is empty."
-        });
+        return json(res, 400, { error: "Message is empty." });
       }
 
       const now = Date.now();
-
       user.seen = now;
       user.sent = user.sent.filter(t => now - t < 10000);
 
       if (user.sent.length >= 8) {
-        return json(res, 429, {
-          error: "Slow down a second."
-        });
+        return json(res, 429, { error: "Slow down a second." });
       }
 
       user.sent.push(now);
@@ -251,27 +226,73 @@ http.createServer((req, res) => {
 
       history.push(msg);
 
-      if (history.length > 200) {
-        history.shift();
-      }
+      if (history.length > 200) history.shift();
 
       send("message", msg);
-
-      json(res, 200, {
-        ok: true
-      });
+      json(res, 200, { ok: true });
     });
   }
 
-  json(res, 404, {
-    error: "Not found"
-  });
+  if (req.method === "POST" && url.pathname.startsWith("/voice/")) {
+    return readBody(req, res, b => {
+      const user = users.get(b.token);
+
+      if (!user) {
+        return json(res, 401, {
+          error: "Please pick your name again."
+        });
+      }
+
+      user.seen = Date.now();
+
+      if (url.pathname === "/voice/join") {
+        if (!user.voice && voiceList().length >= 8) {
+          return json(res, 409, {
+            error: "Voice is full (8 people max)."
+          });
+        }
+
+        const peers = voiceList().filter(p => p.id !== user.id);
+
+        user.voice = true;
+        send("voice", voiceList());
+
+        return json(res, 200, { peers });
+      }
+
+      if (url.pathname === "/voice/leave") {
+        leaveVoice(user);
+        return json(res, 200, { ok: true });
+      }
+
+      if (url.pathname === "/voice/signal") {
+        const target = [...users.values()].find(
+          u => u.id === b.to && u.voice
+        );
+
+        if (!user.voice || !target) {
+          return json(res, 404, { error: "Not in voice" });
+        }
+
+        sendTo(target, "signal", {
+          from: user.id,
+          data: b.data
+        });
+
+        return json(res, 200, { ok: true });
+      }
+
+      json(res, 404, { error: "Not found" });
+    });
+  }
+
+  json(res, 404, { error: "Not found" });
 
 }).listen(PORT, () => {
-  console.log(`Chat running on port ${PORT}`);
+  console.log(`Chat running at http://localhost:${PORT}`);
 });
 
-// KEEP CONNECTIONS ALIVE
+// Keep connections alive, and free up names unused for 30 minutes.
 setInterval(() => {
   for (const res of clients.keys()) {
     res.write(": ping\n\n");
@@ -280,316 +301,11 @@ setInterval(() => {
   const active = new Set(clients.values());
 
   for (const [token, u] of users) {
-    if (
-      !active.has(u) &&
-      Date.now() - u.seen > 30 * 60 * 1000
-    ) {
+    if (!active.has(u) && Date.now() - u.seen > 30 * 60 * 1000) {
       users.delete(token);
     }
   }
 }, 25000);
 
-// THE BIG CHAT WEBSITE
-const PAGE = `<!DOCTYPE html>
-<html lang="en">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>The Big Chat</title>
-
-<style>
-  * { box-sizing: border-box; }
-
-  body {
-    margin: 0;
-    height: 100dvh;
-    font: 16px system-ui, sans-serif;
-    background: #12111a;
-    color: #f2f0f7;
-    display: flex;
-    justify-content: center;
-  }
-
-  [hidden] { display: none !important; }
-
-  input, button {
-    font: inherit;
-    border-radius: 12px;
-    border: 0;
-    padding: 12px 16px;
-  }
-
-  input {
-    background: #24212f;
-    color: inherit;
-    min-width: 0;
-    flex: 1;
-    outline: 2px solid transparent;
-  }
-
-  input:focus { outline-color: #8b6cff; }
-
-  button {
-    background: #8b6cff;
-    color: white;
-    font-weight: 600;
-    cursor: pointer;
-  }
-
-  #join {
-    align-self: center;
-    width: min(400px, 90%);
-    text-align: center;
-  }
-
-  #join h1 {
-    font-size: 40px;
-    margin: 0 0 8px;
-  }
-
-  #join p { color: #aaa3bd; }
-
-  #join form {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    margin-top: 24px;
-  }
-
-  #join input { flex: none; }
-
-  .error {
-    color: #ff8b9a;
-    min-height: 1.4em;
-    font-size: 14px;
-    margin: 8px 0;
-  }
-
-  #chat {
-    width: min(800px, 100%);
-    display: flex;
-    flex-direction: column;
-    padding: 0 12px 8px;
-  }
-
-  header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    padding: 16px 4px;
-  }
-
-  header b { font-size: 20px; }
-
-  #online {
-    color: #5ee0a0;
-    font-size: 14px;
-  }
-
-  #list {
-    flex: 1;
-    overflow-y: auto;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    padding: 4px;
-  }
-
-  .msg {
-    background: #1d1a28;
-    padding: 8px 12px;
-    border-radius: 14px;
-    align-self: flex-start;
-    max-width: 85%;
-    overflow-wrap: anywhere;
-  }
-
-  .msg.me {
-    background: #3a2c78;
-    align-self: flex-end;
-  }
-
-  .meta {
-    font-size: 12px;
-    color: #aaa3bd;
-    margin-bottom: 2px;
-  }
-
-  #send {
-    display: flex;
-    gap: 8px;
-  }
-</style>
-
-<div id="join">
-  <h1>The Big Chat</h1>
-  <p>One room. Everyone's in it. What should we call you?</p>
-
-  <form id="joinForm">
-    <input
-      id="name"
-      placeholder="Your name"
-      maxlength="24"
-      autocomplete="off"
-      autofocus
-    >
-    <button>Join the chat</button>
-  </form>
-
-  <div class="error" id="joinError"></div>
-</div>
-
-<div id="chat" hidden>
-  <header>
-    <b>The Big Chat</b>
-    <span id="online"></span>
-  </header>
-
-  <div id="list"></div>
-  <div class="error" id="chatError"></div>
-
-  <form id="send">
-    <input
-      id="text"
-      placeholder="Say something..."
-      maxlength="500"
-      autocomplete="off"
-    >
-    <button>Send</button>
-  </form>
-</div>
-
-<script>
-  const $ = id => document.getElementById(id);
-
-  let token, me, stream;
-
-  async function post(path, body) {
-    try {
-      const r = await fetch(path, {
-        method: "POST",
-        body: JSON.stringify(body)
-      });
-
-      return {
-        status: r.status,
-        ...(await r.json())
-      };
-    } catch {
-      return {
-        error: "Can't reach the server. Try again."
-      };
-    }
-  }
-
-  function add(m) {
-    const list = $("list");
-
-    const atBottom =
-      list.scrollHeight -
-      list.scrollTop -
-      list.clientHeight < 80;
-
-    const el = document.createElement("div");
-
-    el.className =
-      "msg" + (m.name === me ? " me" : "");
-
-    const meta = document.createElement("div");
-    meta.className = "meta";
-
-    meta.textContent =
-      m.name + " · " +
-      new Date(m.time).toLocaleTimeString([], {
-        hour: "2-digit",
-        minute: "2-digit"
-      });
-
-    const body = document.createElement("div");
-    body.textContent = m.text;
-
-    el.append(meta, body);
-    list.append(el);
-
-    while (list.children.length > 300) {
-      list.firstChild.remove();
-    }
-
-    if (atBottom || m.name === me) {
-      list.scrollTop = list.scrollHeight;
-    }
-  }
-
-  function kick(msg) {
-    stream?.close();
-
-    $("chat").hidden = true;
-    $("join").hidden = false;
-    $("joinError").textContent = msg;
-  }
-
-  $("joinForm").onsubmit = async e => {
-    e.preventDefault();
-
-    const r = await post("/join", {
-      name: $("name").value
-    });
-
-    if (r.error) {
-      return $("joinError").textContent = r.error;
-    }
-
-    token = r.token;
-    me = r.name;
-
-    $("join").hidden = true;
-    $("chat").hidden = false;
-    $("text").focus();
-
-    stream = new EventSource("/events?token=" + token);
-
-    stream.addEventListener("history", e => {
-      $("list").replaceChildren();
-      JSON.parse(e.data).forEach(add);
-    });
-
-    stream.addEventListener("message", e => {
-      add(JSON.parse(e.data));
-    });
-
-    stream.addEventListener("online", e => {
-      $("online").textContent = "● " + e.data + " online";
-    });
-
-    stream.onerror = () => {
-      if (stream.readyState === 2) {
-        kick("You got disconnected. Pick your name again.");
-      }
-    };
-  };
-
-  $("send").onsubmit = async e => {
-    e.preventDefault();
-
-    const text = $("text").value;
-
-    if (!text.trim()) return;
-
-    $("text").value = "";
-
-    const r = await post("/message", {
-      token,
-      text
-    });
-
-    if (r.status === 401) {
-      return kick(r.error);
-    }
-
-    $("chatError").textContent = r.error || "";
-
-    if (r.error && !$("text").value) {
-      $("text").value = text;
-    }
-  };
-</script>
-</html>`;
+// Your existing PAGE HTML and browser JavaScript go below.
+// Keep your existing PAGE template exactly as it is.
