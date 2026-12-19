@@ -1,11 +1,23 @@
-// The Big Chat: one public chat room. No dependencies. Run with: node server.js
+// The Big Chat: one public chat room with accounts.
+// Needs a Postgres database: set DATABASE_URL, then run: node server.js
 const http = require("http");
 const crypto = require("crypto");
+const { promisify } = require("util");
+const { Pool } = require("pg");
+
+if (!process.env.DATABASE_URL) {
+  console.error("DATABASE_URL is not set. Paste your Postgres connection string into it (see the setup steps).");
+  process.exit(1);
+}
+const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
+pool.on("error", e => console.error("Database error:", e.message));
+const q = (text, params) => pool.query(text, params);
+const scrypt = promisify(crypto.scrypt);
 
 const PORT = process.env.PORT || 3000;
-const history = [];          // last 200 messages, cleared when the server restarts
+const history = [];          // the last 200 messages (kept in memory, saved in the database)
 const clients = new Map();   // open connection -> user
-const users = new Map();     // token -> { name, sent: [] }
+const users = new Map();     // account id -> signed-in user (loaded when they are active)
 const shares = new Set();    // users currently sharing their screen
 
 const validAvatar = a =>
@@ -42,6 +54,92 @@ function stopShare(user) {
 function online() {
   send("online", new Set(clients.values()).size);
 }
+// ---- accounts ----
+const sha = s => crypto.createHash("sha256").update(s).digest("hex");
+const nameKey = n => n.normalize("NFKC").toLowerCase();
+const tokenCache = new Map();   // session token hash -> account id
+const tickets = new Map();      // short-lived pass for opening the live connection
+let DUMMY_HASH = "";
+
+async function hashPw(pw) {
+  const salt = crypto.randomBytes(16);
+  const key = await scrypt(pw, salt, 64);
+  return salt.toString("hex") + ":" + key.toString("hex");
+}
+async function checkPw(pw, stored) {
+  const [s, k] = String(stored).split(":");
+  const key = await scrypt(pw, Buffer.from(s, "hex"), 64);
+  const want = Buffer.from(k, "hex");
+  return key.length === want.length && crypto.timingSafeEqual(key, want);
+}
+async function newSession(userId) {
+  const token = crypto.randomBytes(32).toString("hex");
+  await q("INSERT INTO sessions (token_hash, user_id) VALUES ($1, $2)", [sha(token), userId]);
+  return token;
+}
+async function getLive(id) {
+  let u = users.get(id);
+  if (u) return u;
+  const { rows } = await q("SELECT id, username, avatar FROM accounts WHERE id = $1", [id]);
+  if (!rows.length) return null;
+  u = users.get(id);
+  if (!u) {
+    u = { id, name: rows[0].username, avatar: rows[0].avatar, sent: [], seen: Date.now(), voice: false };
+    users.set(id, u);
+  }
+  return u;
+}
+async function auth(token) {
+  if (typeof token !== "string" || !/^[0-9a-f]{64}$/.test(token)) return null;
+  const h = sha(token);
+  let id = tokenCache.get(h);
+  if (!id) {
+    const { rows } = await q("SELECT user_id FROM sessions WHERE token_hash = $1 AND created_at > now() - interval '60 days'", [h]);
+    if (!rows.length) return null;
+    id = rows[0].user_id;
+    if (tokenCache.size > 10000) tokenCache.clear();
+    tokenCache.set(h, id);
+  }
+  const u = await getLive(id);
+  if (u) u.seen = Date.now();
+  return u;
+}
+const profile = (u, token) => ({ token, id: u.id, name: u.name, avatar: u.avatar });
+
+// Simple attempt limits (in memory): max tries per key per window.
+const tries = new Map();
+const limited = (key, max) => { const t = tries.get(key); return !!t && t.reset > Date.now() && t.n >= max; };
+function note(key, windowMs) {
+  const now = Date.now();
+  let t = tries.get(key);
+  if (!t || t.reset <= now) t = { n: 0, reset: now + windowMs };
+  t.n++;
+  tries.set(key, t);
+}
+const ipOf = req => (req.headers["x-forwarded-for"] || "").split(",")[0].trim() || req.socket.remoteAddress || "?";
+
+async function init() {
+  await q(`CREATE TABLE IF NOT EXISTS accounts (
+    id text PRIMARY KEY, username text NOT NULL, username_key text NOT NULL UNIQUE,
+    pass_hash text NOT NULL, avatar text, created_at timestamptz NOT NULL DEFAULT now())`);
+  await q(`CREATE TABLE IF NOT EXISTS sessions (
+    token_hash text PRIMARY KEY, user_id text NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    created_at timestamptz NOT NULL DEFAULT now())`);
+  await q(`CREATE TABLE IF NOT EXISTS messages (
+    id bigserial PRIMARY KEY, user_id text, username text NOT NULL, avatar text,
+    text text NOT NULL DEFAULT '', image text, created_at timestamptz NOT NULL DEFAULT now())`);
+  await q("DELETE FROM sessions WHERE created_at < now() - interval '60 days'");
+  DUMMY_HASH = await hashPw("not-a-real-password");
+  const { rows } = await q(`SELECT username, avatar, text, image,
+    (extract(epoch from created_at) * 1000)::bigint AS t FROM messages ORDER BY id DESC LIMIT 200`);
+  for (const r of rows.reverse()) {
+    const m = { name: r.username, text: r.text, time: Number(r.t) };
+    if (r.avatar) m.avatar = r.avatar;
+    if (r.image) m.image = r.image;
+    history.push(m);
+  }
+}
+
 function json(res, code, body) {
   res.writeHead(code, { "Content-Type": "application/json" });
   res.end(JSON.stringify(body));
@@ -53,11 +151,14 @@ function readBody(req, res, cb, limit = 30000) {
     let b;
     try { b = JSON.parse(raw); } catch { return json(res, 400, { error: "Bad request" }); }
     if (!b || typeof b !== "object") return json(res, 400, { error: "Bad request" });
-    cb(b);
+    Promise.resolve().then(() => cb(b)).catch(err => {
+      console.error(err);
+      if (!res.headersSent) json(res, 500, { error: "Something went wrong. Try again." });
+    });
   });
 }
 
-http.createServer((req, res) => {
+const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://x");
 
   if (req.method === "GET" && url.pathname === "/") {
@@ -65,50 +166,121 @@ http.createServer((req, res) => {
     return res.end(PAGE);
   }
 
-  if (req.method === "POST" && url.pathname === "/join") {
-    return readBody(req, res, b => {
+  if (req.method === "POST" && url.pathname === "/register") {
+    return readBody(req, res, async b => {
+      const ip = ipOf(req);
+      if (limited("r:" + ip, 5)) return json(res, 429, { error: "Too many new accounts from your network. Try again later." });
       const name = clean(b.name, 24);
-      if (name.length < 2) return json(res, 400, { error: "Pick a name with at least 2 characters." });
-      const key = name.normalize("NFKC").toLowerCase();
-      for (const u of users.values())
-        if (u.name.normalize("NFKC").toLowerCase() === key)
-          return json(res, 409, { error: "That name is taken. Try another." });
+      if (!/^[\p{L}\p{N}_. -]{2,24}$/u.test(name))
+        return json(res, 400, { error: "Usernames are 2 to 24 letters, numbers, spaces, dots, dashes or underscores." });
+      if (typeof b.password !== "string" || b.password.length < 8 || b.password.length > 128)
+        return json(res, 400, { error: "Your password needs at least 8 characters." });
       if (b.avatar != null && !validAvatar(b.avatar)) return json(res, 400, { error: "That profile picture didn't work." });
-      if (users.size > 5000) return json(res, 503, { error: "The chat is full." });
-      const token = crypto.randomUUID();
-      const avatar = b.avatar || null;
-      const user = { id: crypto.randomUUID().slice(0, 8), name, sent: [], seen: Date.now(), voice: false, avatar };
-      users.set(token, user);
-      json(res, 200, { token, name, id: user.id });
+      const id = crypto.randomBytes(6).toString("hex");
+      const passHash = await hashPw(b.password);
+      try {
+        await q("INSERT INTO accounts (id, username, username_key, pass_hash, avatar) VALUES ($1, $2, $3, $4, $5)",
+          [id, name, nameKey(name), passHash, b.avatar || null]);
+      } catch (e) {
+        if (e.code === "23505") return json(res, 409, { error: "That username is taken. Try another." });
+        throw e;
+      }
+      note("r:" + ip, 60 * 60 * 1000);
+      const user = await getLive(id);
+      json(res, 200, profile(user, await newSession(id)));
     }, 40000);
   }
 
-  if (req.method === "GET" && url.pathname === "/events") {
-    const user = users.get(url.searchParams.get("token"));
-    if (!user) return json(res, 401, { error: "Join first" });
-    res.writeHead(200, {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
-      "X-Accel-Buffering": "no",
+  if (req.method === "POST" && url.pathname === "/login") {
+    return readBody(req, res, async b => {
+      const ip = ipOf(req), name = clean(b.name, 24), key = nameKey(name);
+      if (limited("u:" + key, 10) || limited("i:" + ip, 40))
+        return json(res, 429, { error: "Too many tries. Wait 15 minutes and try again." });
+      const { rows } = await q("SELECT id, pass_hash FROM accounts WHERE username_key = $1", [key]);
+      const pw = typeof b.password === "string" ? b.password.slice(0, 128) : "";
+      const ok = await checkPw(pw, rows.length ? rows[0].pass_hash : DUMMY_HASH);
+      if (!rows.length || !ok) {
+        note("u:" + key, 15 * 60 * 1000);
+        note("i:" + ip, 15 * 60 * 1000);
+        return json(res, 401, { error: "Wrong username or password." });
+      }
+      tries.delete("u:" + key);
+      const user = await getLive(rows[0].id);
+      json(res, 200, profile(user, await newSession(user.id)));
     });
-    res.write(`event: history\ndata: ${JSON.stringify(history)}\n\n`);
-    res.write(`event: voice\ndata: ${JSON.stringify(voiceList())}\n\n`);
-    res.write(`event: share\ndata: ${JSON.stringify(shareList())}\n\n`);
-    clients.set(res, user);
-    online();
-    res.on("close", () => {
-      clients.delete(res);
-      user.seen = Date.now();
-      if (![...clients.values()].includes(user)) { leaveVoice(user); stopShare(user); }
+  }
+
+  if (req.method === "POST" && url.pathname === "/me") {
+    return readBody(req, res, async b => {
+      const user = await auth(b.token);
+      if (!user) return json(res, 401, { error: "Please log in again." });
+      json(res, 200, profile(user, undefined));
+    });
+  }
+
+  if (req.method === "POST" && url.pathname === "/logout") {
+    return readBody(req, res, async b => {
+      if (typeof b.token === "string") {
+        const h = sha(b.token);
+        tokenCache.delete(h);
+        await q("DELETE FROM sessions WHERE token_hash = $1", [h]);
+      }
+      json(res, 200, { ok: true });
+    });
+  }
+
+  // A one-use pass (valid 30 seconds) to open the live connection, so the
+  // long-lived login token never appears in a web address.
+  if (req.method === "POST" && url.pathname === "/ticket") {
+    return readBody(req, res, async b => {
+      const user = await auth(b.token);
+      if (!user) return json(res, 401, { error: "Please log in again." });
+      const ticket = crypto.randomBytes(16).toString("hex");
+      tickets.set(ticket, { id: user.id, exp: Date.now() + 30000 });
+      json(res, 200, { ticket });
+    });
+  }
+
+  if (req.method === "GET" && url.pathname === "/events") {
+    const t = tickets.get(url.searchParams.get("ticket"));
+    tickets.delete(url.searchParams.get("ticket"));
+    if (!t || t.exp < Date.now()) return json(res, 401, { error: "Log in again" });
+    getLive(t.id).then(user => {
+      if (!user) return json(res, 401, { error: "Log in again" });
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+      });
+      // One live connection per account: a newer one replaces the older one.
+      for (const [old, u] of [...clients]) if (u === user) {
+        clients.delete(old);
+        old.write("event: replaced\ndata: {}\n\n");
+        old.end();
+      }
+      leaveVoice(user); stopShare(user);
+      res.write(`event: history\ndata: ${JSON.stringify(history)}\n\n`);
+      res.write(`event: voice\ndata: ${JSON.stringify(voiceList())}\n\n`);
+      res.write(`event: share\ndata: ${JSON.stringify(shareList())}\n\n`);
+      clients.set(res, user);
       online();
+      res.on("close", () => {
+        clients.delete(res);
+        user.seen = Date.now();
+        if (![...clients.values()].includes(user)) { leaveVoice(user); stopShare(user); }
+        online();
+      });
+    }).catch(err => {
+      console.error(err);
+      if (!res.headersSent) json(res, 500, { error: "Something went wrong." });
     });
     return;
   }
 
   if (req.method === "POST" && url.pathname === "/message") {
-    return readBody(req, res, b => {
-      const user = users.get(b.token);
-      if (!user) return json(res, 401, { error: "Please pick your name again." });
+    return readBody(req, res, async b => {
+      const user = await auth(b.token);
+      if (!user) return json(res, 401, { error: "Please log in again." });
       const text = clean(b.text, 500);
       let image = null;
       if (b.image != null) {
@@ -126,6 +298,12 @@ http.createServer((req, res) => {
       const msg = { name: user.name, text, time: now };
       if (user.avatar) msg.avatar = user.avatar;
       if (image) msg.image = image;
+      const { rows } = await q("INSERT INTO messages (user_id, username, avatar, text, image) VALUES ($1, $2, $3, $4, $5) RETURNING id",
+        [user.id, user.name, msg.avatar || null, text, image]);
+      // Keep only the newest 2000 messages and the newest 20 pictures in the database.
+      q("DELETE FROM messages WHERE id <= $1::bigint - 2000", [rows[0].id]).catch(() => {});
+      if (image) q(`UPDATE messages SET image = NULL, text = CASE WHEN text = '' THEN '[image expired]' ELSE text END
+        WHERE image IS NOT NULL AND id NOT IN (SELECT id FROM messages WHERE image IS NOT NULL ORDER BY id DESC LIMIT 20)`).catch(() => {});
       history.push(msg);
       if (history.length > 200) history.shift();
       // Only keep pictures for the 20 most recent image messages, to save memory.
@@ -140,9 +318,9 @@ http.createServer((req, res) => {
   }
 
   if (req.method === "POST" && url.pathname.startsWith("/voice/")) {
-    return readBody(req, res, b => {
-      const user = users.get(b.token);
-      if (!user) return json(res, 401, { error: "Please pick your name again." });
+    return readBody(req, res, async b => {
+      const user = await auth(b.token);
+      if (!user) return json(res, 401, { error: "Please log in again." });
       user.seen = Date.now();
       if (url.pathname === "/voice/join") {
         if (!user.voice && voiceList().length >= 8)
@@ -167,10 +345,11 @@ http.createServer((req, res) => {
   }
 
   if (req.method === "POST" && url.pathname === "/avatar") {
-    return readBody(req, res, b => {
-      const user = users.get(b.token);
-      if (!user) return json(res, 401, { error: "Please pick your name again." });
+    return readBody(req, res, async b => {
+      const user = await auth(b.token);
+      if (!user) return json(res, 401, { error: "Please log in again." });
       if (!validAvatar(b.avatar)) return json(res, 400, { error: "That picture didn't work." });
+      await q("UPDATE accounts SET avatar = $1 WHERE id = $2", [b.avatar, user.id]);
       user.avatar = b.avatar;
       user.seen = Date.now();
       if (user.voice) send("voice", voiceList());
@@ -179,9 +358,9 @@ http.createServer((req, res) => {
   }
 
   if (req.method === "POST" && url.pathname.startsWith("/share/")) {
-    return readBody(req, res, b => {
-      const user = users.get(b.token);
-      if (!user) return json(res, 401, { error: "Please pick your name again." });
+    return readBody(req, res, async b => {
+      const user = await auth(b.token);
+      if (!user) return json(res, 401, { error: "Please log in again." });
       user.seen = Date.now();
       if (url.pathname === "/share/start") {
         if (!shares.has(user) && shares.size >= 4)
@@ -207,14 +386,21 @@ http.createServer((req, res) => {
   }
 
   json(res, 404, { error: "Not found" });
-}).listen(PORT, () => console.log(`Chat running at http://localhost:${PORT}`));
+});
 
-// Keep connections alive, and free up names unused for 30 minutes.
+init()
+  .then(() => server.listen(PORT, () => console.log(`Chat running at http://localhost:${PORT}`)))
+  .catch(e => { console.error("Couldn't start:", e.message); process.exit(1); });
+
+// Keep connections alive, and tidy up idle sessions and old attempts.
 setInterval(() => {
   for (const res of clients.keys()) res.write(": ping\n\n");
   const active = new Set(clients.values());
-  for (const [token, u] of users)
-    if (!active.has(u) && Date.now() - u.seen > 30 * 60 * 1000) users.delete(token);
+  for (const [id, u] of users)
+    if (!active.has(u) && Date.now() - u.seen > 30 * 60 * 1000) users.delete(id);
+  const now = Date.now();
+  for (const [k, t] of tickets) if (t.exp < now) tickets.delete(k);
+  for (const [k, t] of tries) if (t.reset < now) tries.delete(k);
 }, 25000);
 
 const PAGE = `<!DOCTYPE html>
@@ -235,6 +421,11 @@ const PAGE = `<!DOCTYPE html>
   #join p { color: #aaa3bd; }
   #join form { display: flex; flex-direction: column; gap: 10px; margin-top: 24px; }
   #join input { flex: none; }
+  #tabs { display: flex; gap: 8px; justify-content: center; margin-top: 16px; }
+  #tabs button { background: #24212f; padding: 8px 14px; }
+  #tabs button.on { background: #8b6cff; }
+  header > div:last-child { gap: 12px; }
+  #logout { padding: 6px 12px; font-size: 13px; background: #3a3550; }
   .error { color: #ff8b9a; min-height: 1.4em; font-size: 14px; margin: 8px 0; }
   #chat { width: min(800px, 100%); display: flex; flex-direction: column; padding: 0 12px 8px; }
   header { display: flex; justify-content: space-between; align-items: center; padding: 16px 4px; }
@@ -303,17 +494,19 @@ const PAGE = `<!DOCTYPE html>
 </style>
 <div id="join">
   <h1>The Big Chat</h1>
-  <p>One room. Everyone's in it. What should we call you?</p>
+  <p>One room. Everyone's in it.</p>
+  <div id="tabs"><button type="button" id="tabLogin" class="on">Log in</button><button type="button" id="tabReg">Create account</button></div>
   <form id="joinForm">
-    <button id="pick" type="button" title="Choose a profile picture">+ Photo</button>
+    <button id="pick" type="button" title="Choose a profile picture" hidden>+ Photo</button>
     <input id="avfile" type="file" accept="image/*" hidden>
-    <input id="name" placeholder="Your name" maxlength="24" autocomplete="off" autofocus>
-    <button>Join the chat</button>
+    <input id="name" placeholder="Username" maxlength="24" autocomplete="username" autofocus>
+    <input id="pass" type="password" placeholder="Password" maxlength="128" autocomplete="current-password">
+    <button id="joinBtn">Log in</button>
   </form>
   <div class="error" id="joinError"></div>
 </div>
 <div id="chat" hidden>
-  <header><div><button id="myav" type="button" title="Change your profile picture"></button><b>The Big Chat</b></div><span id="online"></span></header>
+  <header><div><button id="myav" type="button" title="Change your profile picture"></button><b>The Big Chat</b></div><div><span id="online"></span><button id="logout" type="button">Log out</button></div></header>
   <div id="voicebar">
     <button id="vjoin">🎙 Join voice</button>
     <button id="vmute" class="alt" hidden>Mute</button>
@@ -339,7 +532,7 @@ const PAGE = `<!DOCTYPE html>
 <div id="zoom" hidden><img alt=""></div>
 <script>
   const $ = id => document.getElementById(id);
-  let joinAvatar = null, myAvatar = null, token, me, myId, stream, voice = null, voiceUsers = [], share = [], sharing = null, watching = new Map();
+  let mode = "login", joinAvatar = null, myAvatar = null, token, me, myId, stream, voice = null, voiceUsers = [], share = [], sharing = null, watching = new Map();
 
   async function post(path, body) {
     try {
@@ -401,12 +594,13 @@ const PAGE = `<!DOCTYPE html>
     while (list.children.length > 300) list.firstChild.remove();
     if (atBottom || m.name === me) list.scrollTop = list.scrollHeight;
   }
-  function kick(msg) {
+  function kick(msg, forget) {
     stopVoice(); stopShare(); stopAllWatching();
-    stream?.close();
+    stream?.close(); stream = null;
+    if (forget) { token = null; try { localStorage.removeItem("bigchat_token"); } catch {} }
     $("chat").hidden = true;
     $("join").hidden = false;
-    $("joinError").textContent = msg;
+    $("joinError").textContent = msg || "";
   }
   $("avfile2").onchange = async () => {
     const f = $("avfile2").files[0]; $("avfile2").value = "";
@@ -414,7 +608,7 @@ const PAGE = `<!DOCTYPE html>
     try {
       const a = await cropAvatar(f);
       const r = await post("/avatar", { token, avatar: a });
-      if (r.status === 401) return kick(r.error);
+      if (r.status === 401) return kick(r.error, true);
       if (r.error) return $("chatError").textContent = r.error;
       myAvatar = a; showMyAvatar(); $("chatError").textContent = "";
     } catch { $("chatError").textContent = "Couldn't use that picture."; }
@@ -427,13 +621,41 @@ const PAGE = `<!DOCTYPE html>
     catch { $("joinError").textContent = "Couldn't use that picture."; }
   };
   $("myav").onclick = () => $("avfile2").click();
+  function setMode(m) {
+    mode = m;
+    $("tabLogin").classList.toggle("on", m === "login");
+    $("tabReg").classList.toggle("on", m === "register");
+    $("pick").hidden = m === "login";
+    $("joinBtn").textContent = m === "login" ? "Log in" : "Create account";
+    $("pass").autocomplete = m === "login" ? "current-password" : "new-password";
+    $("pass").placeholder = m === "login" ? "Password" : "Password (8+ characters)";
+    $("joinError").textContent = "";
+  }
+  $("tabLogin").onclick = () => setMode("login");
+  $("tabReg").onclick = () => setMode("register");
   $("joinForm").onsubmit = async e => {
     e.preventDefault();
-    const r = await post("/join", { name: $("name").value, avatar: joinAvatar });
+    $("joinBtn").disabled = true;
+    const r = await post(mode === "login" ? "/login" : "/register",
+      { name: $("name").value, password: $("pass").value, avatar: mode === "register" ? joinAvatar : undefined });
+    $("joinBtn").disabled = false;
     if (r.error) return $("joinError").textContent = r.error;
-    token = r.token; me = r.name; myId = r.id; myAvatar = joinAvatar; showMyAvatar();
+    $("pass").value = "";
+    enter(r);
+  };
+  function enter(r) {
+    token = r.token || token; me = r.name; myId = r.id; myAvatar = r.avatar || null; showMyAvatar();
+    try { localStorage.setItem("bigchat_token", token); } catch {}
     $("join").hidden = true; $("chat").hidden = false; $("text").focus();
-    stream = new EventSource("/events?token=" + token);
+    connect();
+  }
+  async function connect() {
+    if ($("chat").hidden || !token) return;
+    const t = await post("/ticket", { token });
+    if (t.status === 401) return kick("Your session expired. Please log in again.", true);
+    if (t.error) return setTimeout(connect, 3000);
+    stream?.close();
+    stream = new EventSource("/events?ticket=" + t.ticket);
     stream.addEventListener("history", e => { $("list").replaceChildren(); JSON.parse(e.data).forEach(add); });
     stream.addEventListener("message", e => add(JSON.parse(e.data)));
     stream.addEventListener("online", e => $("online").textContent = "● " + e.data + " online");
@@ -441,7 +663,17 @@ const PAGE = `<!DOCTYPE html>
     stream.addEventListener("signal", e => onSignal(JSON.parse(e.data)));
     stream.addEventListener("share", e => { share = JSON.parse(e.data) || []; renderShare(); });
     stream.addEventListener("sharesig", e => onShareSig(JSON.parse(e.data)));
-    stream.onerror = () => { if (stream.readyState === 2) kick("You got disconnected. Pick your name again."); };
+    stream.addEventListener("replaced", () => kick("You're logged in somewhere else. Log in again to use the chat here."));
+    stream.onerror = () => {
+      if (stream.readyState !== 2) return;       // the browser is retrying by itself
+      stopVoice(); stopShare(); stopAllWatching();
+      setTimeout(connect, 1500);                 // the one-use pass was spent: get a new one
+    };
+  }
+  $("logout").onclick = async () => {
+    stopVoice(); stopShare(); stopAllWatching();
+    await post("/logout", { token });
+    kick("", true);
   };
   // ---- Voice chat (WebRTC mesh: everyone connects directly to everyone) ----
   const ICE = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }, { urls: "stun:stun1.l.google.com:19302" }] };
@@ -748,9 +980,20 @@ const PAGE = `<!DOCTYPE html>
     if (!text.trim() && !image) return;
     $("text").value = ""; setImage(null);
     const r = await post("/message", { token, text, image });
-    if (r.status === 401) return kick(r.error);
+    if (r.status === 401) return kick(r.error, true);
     $("chatError").textContent = r.error || "";
     if (r.error) { if (!$("text").value) $("text").value = text; if (!pendingImage) setImage(image); }
   };
+  // Stay logged in after a refresh.
+  (async () => {
+    let t = null;
+    try { t = localStorage.getItem("bigchat_token"); } catch {}
+    if (!t) return;
+    token = t;
+    const r = await post("/me", { token });
+    if (r.status === 401) { token = null; try { localStorage.removeItem("bigchat_token"); } catch {} return; }
+    if (r.error) { token = null; $("joinError").textContent = r.error; return; }
+    enter(r);
+  })();
 </script>
 </html>`;
