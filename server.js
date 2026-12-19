@@ -8,6 +8,11 @@ const clients = new Map();   // open connection -> user
 const users = new Map();     // token -> { name, sent: [] }
 let share = null;            // { user } while someone is sharing their screen
 
+const validAvatar = a =>
+  typeof a === "string" && a.length < 25000 &&
+  /^data:image\/jpeg;base64,[A-Za-z0-9+\/]+={0,2}$/.test(a) &&
+  Buffer.from(a.slice(23, 31), "base64")[0] === 0xff;
+
 const clean = (s, max) =>
   String(s ?? "").replace(/[\p{Cc}\p{Cf}]/gu, "").trim().slice(0, max);
 
@@ -16,7 +21,7 @@ function send(event, data) {
   for (const res of clients.keys()) res.write(line);
 }
 function voiceList() {
-  return [...users.values()].filter(u => u.voice).map(u => ({ id: u.id, name: u.name }));
+  return [...users.values()].filter(u => u.voice).map(u => ({ id: u.id, name: u.name, avatar: u.avatar }));
 }
 function sendTo(user, event, data) {
   const line = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -69,12 +74,14 @@ http.createServer((req, res) => {
       for (const u of users.values())
         if (u.name.normalize("NFKC").toLowerCase() === key)
           return json(res, 409, { error: "That name is taken. Try another." });
+      if (b.avatar != null && !validAvatar(b.avatar)) return json(res, 400, { error: "That profile picture didn't work." });
       if (users.size > 5000) return json(res, 503, { error: "The chat is full." });
       const token = crypto.randomUUID();
-      const user = { id: crypto.randomUUID().slice(0, 8), name, sent: [], seen: Date.now(), voice: false };
+      const avatar = b.avatar || null;
+      const user = { id: crypto.randomUUID().slice(0, 8), name, sent: [], seen: Date.now(), voice: false, avatar };
       users.set(token, user);
       json(res, 200, { token, name, id: user.id });
-    });
+    }, 40000);
   }
 
   if (req.method === "GET" && url.pathname === "/events") {
@@ -118,6 +125,7 @@ http.createServer((req, res) => {
       if (user.sent.length >= 8) return json(res, 429, { error: "Slow down a second." });
       user.sent.push(now);
       const msg = { name: user.name, text, time: now };
+      if (user.avatar) msg.avatar = user.avatar;
       if (image) msg.image = image;
       history.push(msg);
       if (history.length > 200) history.shift();
@@ -157,6 +165,18 @@ http.createServer((req, res) => {
       }
       json(res, 404, { error: "Not found" });
     });
+  }
+
+  if (req.method === "POST" && url.pathname === "/avatar") {
+    return readBody(req, res, b => {
+      const user = users.get(b.token);
+      if (!user) return json(res, 401, { error: "Please pick your name again." });
+      if (!validAvatar(b.avatar)) return json(res, 400, { error: "That picture didn't work." });
+      user.avatar = b.avatar;
+      user.seen = Date.now();
+      if (user.voice) send("voice", voiceList());
+      json(res, 200, { ok: true });
+    }, 40000);
   }
 
   if (req.method === "POST" && url.pathname.startsWith("/share/")) {
@@ -226,6 +246,18 @@ const PAGE = `<!DOCTYPE html>
   .msg.me { background: #3a2c78; align-self: flex-end; }
   .meta { font-size: 12px; color: #aaa3bd; margin-bottom: 2px; }
   #send { display: flex; gap: 8px; }
+  .msg { display: flex; gap: 10px; }
+  .content { min-width: 0; }
+  .av { width: 36px; height: 36px; border-radius: 50%; flex: none; object-fit: cover; display: flex; align-items: center; justify-content: center; font-weight: 700; color: #fff; user-select: none; }
+  .av.sm { width: 28px; height: 28px; font-size: 13px; }
+  #voicenames { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .vp { display: flex; align-items: center; gap: 6px; color: #f2f0f7; background: #2a2640; padding: 3px 10px 3px 3px; border-radius: 99px; }
+  .vp .av { box-shadow: 0 0 0 2px transparent; transition: box-shadow .1s; }
+  .vp.speaking .av { box-shadow: 0 0 0 3px #5ee0a0; }
+  #pick { width: 96px; height: 96px; border-radius: 50%; padding: 0; align-self: center; background: #24212f; color: #aaa3bd; font-size: 13px; overflow: hidden; }
+  #pick img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  #myav { padding: 0; background: none; border-radius: 50%; margin-right: 10px; }
+  header > div { display: flex; align-items: center; }
   #send .alt { background: #3a3550; padding: 12px 14px; }
   .msg img { display: block; max-width: 100%; max-height: 300px; border-radius: 10px; margin-top: 6px; cursor: zoom-in; }
   #preview { display: flex; align-items: center; gap: 10px; padding: 6px 4px; font-size: 14px; color: #aaa3bd; }
@@ -241,19 +273,21 @@ const PAGE = `<!DOCTYPE html>
   #screen { background: #000; border-radius: 12px; margin-bottom: 8px; overflow: hidden; position: relative; }
   #screen video { display: block; width: 100%; max-height: 50dvh; object-fit: contain; }
   #screen button { position: absolute; top: 8px; right: 8px; padding: 6px 12px; font-size: 13px; background: rgba(0,0,0,.6); }
-  #voicenames { color: #5ee0a0; flex: 1; min-width: 120px; }
+  #voicenames { flex: 1; min-width: 120px; color: #aaa3bd; }
 </style>
 <div id="join">
   <h1>The Big Chat</h1>
   <p>One room. Everyone's in it. What should we call you?</p>
   <form id="joinForm">
+    <button id="pick" type="button" title="Choose a profile picture">+ Photo</button>
+    <input id="avfile" type="file" accept="image/*" hidden>
     <input id="name" placeholder="Your name" maxlength="24" autocomplete="off" autofocus>
     <button>Join the chat</button>
   </form>
   <div class="error" id="joinError"></div>
 </div>
 <div id="chat" hidden>
-  <header><b>The Big Chat</b><span id="online"></span></header>
+  <header><div><button id="myav" type="button" title="Change your profile picture"></button><b>The Big Chat</b></div><span id="online"></span></header>
   <div id="voicebar">
     <button id="vjoin">🎙 Join voice</button>
     <button id="vmute" class="alt" hidden>Mute</button>
@@ -261,7 +295,7 @@ const PAGE = `<!DOCTYPE html>
     <button id="sshare" class="alt">🖥 Share screen</button>
     <button id="sstop" class="leave" hidden>Stop sharing</button>
     <button id="swatch" class="watch" hidden>Watch</button>
-    <span id="voicenames"></span>
+    <div id="voicenames"></div>
   </div>
   <div id="screen" hidden><video id="screenVideo" autoplay playsinline controls></video><button id="swatchStop">Stop watching</button></div>
   <div id="audios" hidden></div>
@@ -275,16 +309,45 @@ const PAGE = `<!DOCTYPE html>
     <button>Send</button>
   </form>
 </div>
+<input id="avfile2" type="file" accept="image/*" hidden>
 <div id="zoom" hidden><img alt=""></div>
 <script>
   const $ = id => document.getElementById(id);
-  let token, me, myId, stream, voice = null, voiceUsers = [], share = null, sharing = null, watching = null;
+  let joinAvatar = null, myAvatar = null, token, me, myId, stream, voice = null, voiceUsers = [], share = null, sharing = null, watching = null;
 
   async function post(path, body) {
     try {
       const r = await fetch(path, { method: "POST", body: JSON.stringify(body) });
       return { status: r.status, ...(await r.json()) };
     } catch { return { error: "Can't reach the server. Try again." }; }
+  }
+  function avatarEl(name, src, size) {
+    if (src) {
+      const i = document.createElement("img");
+      i.className = "av" + (size < 36 ? " sm" : ""); i.src = src; i.alt = "";
+      return i;
+    }
+    const d = document.createElement("div");
+    let h = 0;
+    for (const ch of name) h = (h * 31 + ch.codePointAt(0)) % 360;
+    d.className = "av" + (size < 36 ? " sm" : "");
+    d.style.background = "hsl(" + h + ",55%,42%)";
+    d.textContent = [...name][0].toUpperCase();
+    return d;
+  }
+  async function cropAvatar(file) {
+    const bmp = await createImageBitmap(file);
+    const s = Math.min(bmp.width, bmp.height), c = document.createElement("canvas");
+    c.width = c.height = 112;
+    const g = c.getContext("2d");
+    g.fillStyle = "#fff"; g.fillRect(0, 0, 112, 112);
+    g.drawImage(bmp, (bmp.width - s) / 2, (bmp.height - s) / 2, s, s, 0, 0, 112, 112);
+    return c.toDataURL("image/jpeg", 0.8);
+  }
+  function showMyAvatar() { $("myav").replaceChildren(avatarEl(me || "?", myAvatar, 36)); }
+  function showPick() {
+    if (joinAvatar) { const i = document.createElement("img"); i.src = joinAvatar; i.alt = ""; $("pick").replaceChildren(i); }
+    else $("pick").textContent = "+ Photo";
   }
   function add(m) {
     const list = $("list");
@@ -296,14 +359,17 @@ const PAGE = `<!DOCTYPE html>
     meta.textContent = m.name + " · " + new Date(m.time).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
     const body = document.createElement("div");
     body.textContent = m.text;
-    el.append(meta);
-    if (m.text) el.append(body);
+    const box = document.createElement("div");
+    box.className = "content";
+    el.append(avatarEl(m.name, m.avatar, 36), box);
+    box.append(meta);
+    if (m.text) box.append(body);
     if (m.image) {
       const img = document.createElement("img");
       img.src = m.image;
       img.alt = "Picture from " + m.name;
       img.onclick = () => { $("zoom").firstElementChild.src = m.image; $("zoom").hidden = false; };
-      el.append(img);
+      box.append(img);
     }
     list.append(el);
     while (list.children.length > 300) list.firstChild.remove();
@@ -316,11 +382,30 @@ const PAGE = `<!DOCTYPE html>
     $("join").hidden = false;
     $("joinError").textContent = msg;
   }
+  $("avfile2").onchange = async () => {
+    const f = $("avfile2").files[0]; $("avfile2").value = "";
+    if (!f || !f.type.startsWith("image/")) return;
+    try {
+      const a = await cropAvatar(f);
+      const r = await post("/avatar", { token, avatar: a });
+      if (r.status === 401) return kick(r.error);
+      if (r.error) return $("chatError").textContent = r.error;
+      myAvatar = a; showMyAvatar(); $("chatError").textContent = "";
+    } catch { $("chatError").textContent = "Couldn't use that picture."; }
+  };
+  $("pick").onclick = () => $("avfile").click();
+  $("avfile").onchange = async () => {
+    const f = $("avfile").files[0]; $("avfile").value = "";
+    if (!f || !f.type.startsWith("image/")) return;
+    try { joinAvatar = await cropAvatar(f); showPick(); $("joinError").textContent = ""; }
+    catch { $("joinError").textContent = "Couldn't use that picture."; }
+  };
+  $("myav").onclick = () => $("avfile2").click();
   $("joinForm").onsubmit = async e => {
     e.preventDefault();
-    const r = await post("/join", { name: $("name").value });
+    const r = await post("/join", { name: $("name").value, avatar: joinAvatar });
     if (r.error) return $("joinError").textContent = r.error;
-    token = r.token; me = r.name; myId = r.id;
+    token = r.token; me = r.name; myId = r.id; myAvatar = joinAvatar; showMyAvatar();
     $("join").hidden = true; $("chat").hidden = false; $("text").focus();
     stream = new EventSource("/events?token=" + token);
     stream.addEventListener("history", e => { $("list").replaceChildren(); JSON.parse(e.data).forEach(add); });
@@ -340,11 +425,37 @@ const PAGE = `<!DOCTYPE html>
     $("vjoin").hidden = inVoice;
     $("vmute").hidden = !inVoice;
     $("vleave").hidden = !inVoice;
-    $("voicenames").textContent = voiceUsers.length
-      ? "In voice: " + voiceUsers.map(u => u.id === myId ? u.name + " (you)" : u.name).join(", ")
-      : "Nobody in voice yet";
+    const box = $("voicenames");
+    if (!voiceUsers.length) box.textContent = "Nobody in voice yet";
+    else box.replaceChildren(...voiceUsers.map(u => {
+      const t = document.createElement("div");
+      t.className = "vp"; t.dataset.id = u.id;
+      const n = document.createElement("span");
+      n.textContent = u.id === myId ? u.name + " (you)" : u.name;
+      t.append(avatarEl(u.name, u.avatar, 28), n);
+      return t;
+    }));
     if (voice) for (const id of [...voice.peers.keys()])
       if (!voiceUsers.some(u => u.id === id)) closePeer(id);
+  }
+  function watchLevel(id, stream) {
+    if (!voice?.ctx) return;
+    try {
+      const an = voice.ctx.createAnalyser();
+      an.fftSize = 512;
+      voice.ctx.createMediaStreamSource(stream).connect(an);
+      voice.an.set(id, { an, buf: new Uint8Array(an.fftSize) });
+    } catch {}
+  }
+  function speakTick() {
+    if (!voice) return;
+    for (const [id, x] of voice.an) {
+      x.an.getByteTimeDomainData(x.buf);
+      let max = 0;
+      for (const v of x.buf) max = Math.max(max, Math.abs(v - 128));
+      const tile = $("voicenames").querySelector('[data-id="' + id + '"]');
+      if (tile) tile.classList.toggle("speaking", max > 8);
+    }
   }
   function signal(to, data) {
     return post("/voice/signal", { token, to, data });
@@ -355,6 +466,7 @@ const PAGE = `<!DOCTYPE html>
     const pc = new RTCPeerConnection(ICE);
     p = { pc, queue: [], audio: document.createElement("audio") };
     p.audio.autoplay = true;
+    pc.addEventListener("track", e => watchLevel(id, e.streams[0]));
     $("audios").append(p.audio);
     voice.stream.getTracks().forEach(t => pc.addTrack(t, voice.stream));
     pc.onicecandidate = e => { if (e.candidate) signal(id, { candidate: e.candidate }); };
@@ -364,6 +476,7 @@ const PAGE = `<!DOCTYPE html>
     return p;
   }
   function closePeer(id) {
+    voice?.an.delete(id);
     const p = voice?.peers.get(id);
     if (!p) return;
     p.pc.close(); p.audio.remove();
@@ -393,7 +506,12 @@ const PAGE = `<!DOCTYPE html>
     try {
       mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
     } catch { return $("chatError").textContent = "Couldn't use your microphone. Allow access and try again."; }
-    voice = { stream: mic, peers: new Map() };
+    voice = { stream: mic, peers: new Map(), an: new Map() };
+    try {
+      voice.ctx = new AudioContext(); voice.ctx.resume();
+      watchLevel(myId, mic);
+      voice.timer = setInterval(speakTick, 120);
+    } catch {}
     const r = await post("/voice/join", { token });
     if (r.error) { stopVoice(); return $("chatError").textContent = r.error; }
     $("chatError").textContent = "";
@@ -409,6 +527,8 @@ const PAGE = `<!DOCTYPE html>
     if (!voice) return;
     for (const id of [...voice.peers.keys()]) closePeer(id);
     voice.stream.getTracks().forEach(t => t.stop());
+    clearInterval(voice.timer);
+    voice.ctx?.close().catch(() => {});
     voice = null;
     $("vmute").textContent = "Mute";
     if (token) post("/voice/leave", { token });
