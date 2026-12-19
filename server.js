@@ -6,7 +6,7 @@ const PORT = process.env.PORT || 3000;
 const history = [];          // last 200 messages, cleared when the server restarts
 const clients = new Map();   // open connection -> user
 const users = new Map();     // token -> { name, sent: [] }
-let share = null;            // { user } while someone is sharing their screen
+const shares = new Set();    // users currently sharing their screen
 
 const validAvatar = a =>
   typeof a === "string" && a.length < 25000 &&
@@ -32,13 +32,12 @@ function leaveVoice(user) {
   user.voice = false;
   send("voice", voiceList());
 }
-function shareInfo() {
-  return share ? { id: share.user.id, name: share.user.name } : null;
+function shareList() {
+  return [...shares].map(u => ({ id: u.id, name: u.name }));
 }
 function stopShare(user) {
-  if (!share || share.user !== user) return;
-  share = null;
-  send("share", null);
+  if (!shares.delete(user)) return;
+  send("share", shareList());
 }
 function online() {
   send("online", new Set(clients.values()).size);
@@ -94,7 +93,7 @@ http.createServer((req, res) => {
     });
     res.write(`event: history\ndata: ${JSON.stringify(history)}\n\n`);
     res.write(`event: voice\ndata: ${JSON.stringify(voiceList())}\n\n`);
-    res.write(`event: share\ndata: ${JSON.stringify(shareInfo())}\n\n`);
+    res.write(`event: share\ndata: ${JSON.stringify(shareList())}\n\n`);
     clients.set(res, user);
     online();
     res.on("close", () => {
@@ -185,10 +184,10 @@ http.createServer((req, res) => {
       if (!user) return json(res, 401, { error: "Please pick your name again." });
       user.seen = Date.now();
       if (url.pathname === "/share/start") {
-        if (share && share.user !== user)
-          return json(res, 409, { error: share.user.name + " is already sharing their screen." });
-        share = { user };
-        send("share", shareInfo());
+        if (!shares.has(user) && shares.size >= 4)
+          return json(res, 409, { error: "4 people are already sharing. Wait for one to finish." });
+        shares.add(user);
+        send("share", shareList());
         return json(res, 200, { ok: true });
       }
       if (url.pathname === "/share/stop") {
@@ -198,7 +197,7 @@ http.createServer((req, res) => {
       if (url.pathname === "/share/signal") {
         // Only messages between the sharer and a viewer are passed along.
         const target = [...users.values()].find(u => u.id === b.to);
-        if (!share || !target || (share.user !== user && share.user !== target))
+        if (!target || (!shares.has(user) && !shares.has(target)))
           return json(res, 404, { error: "Not sharing" });
         sendTo(target, "sharesig", { from: user.id, data: b.data });
         return json(res, 200, { ok: true });
@@ -270,6 +269,33 @@ const PAGE = `<!DOCTYPE html>
   #voicebar .alt { background: #3a3550; }
   #voicebar .leave { background: #d94b64; }
   #voicebar .watch { background: #2f9e6e; }
+  #screens { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 8px; max-height: 50dvh; overflow-y: auto; }
+  #screens:not(:empty) { margin-bottom: 8px; }
+  .screen { background: #000; border-radius: 12px; overflow: hidden; position: relative; }
+  .screen video { display: block; width: 100%; max-height: 40dvh; object-fit: contain; }
+  .screen button { position: absolute; top: 8px; right: 8px; padding: 6px 12px; font-size: 13px; background: rgba(0,0,0,.6); }
+  .screen .slabel { position: absolute; top: 8px; left: 8px; padding: 4px 10px; font-size: 13px; background: rgba(0,0,0,.6); border-radius: 8px; }
+  #watchbtns { display: contents; }
+  #voicenames { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .vp { display: flex; align-items: center; gap: 6px; color: #f2f0f7; background: #2a2640; padding: 3px 10px 3px 3px; border-radius: 99px; }
+  .vp .av { box-shadow: 0 0 0 2px transparent; transition: box-shadow .1s; }
+  .vp.speaking .av { box-shadow: 0 0 0 3px #5ee0a0; }
+  #pick { width: 96px; height: 96px; border-radius: 50%; padding: 0; align-self: center; background: #24212f; color: #aaa3bd; font-size: 13px; overflow: hidden; }
+  #pick img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  #myav { padding: 0; background: none; border-radius: 50%; margin-right: 10px; }
+  header > div { display: flex; align-items: center; }
+  #send .alt { background: #3a3550; padding: 12px 14px; }
+  .msg img { display: block; max-width: 100%; max-height: 300px; border-radius: 10px; margin-top: 6px; cursor: zoom-in; }
+  #preview { display: flex; align-items: center; gap: 10px; padding: 6px 4px; font-size: 14px; color: #aaa3bd; }
+  #preview img { height: 56px; border-radius: 8px; }
+  #preview button { padding: 6px 10px; background: #3a3550; font-size: 13px; }
+  #zoom { position: fixed; inset: 0; background: rgba(0,0,0,.85); display: flex; align-items: center; justify-content: center; cursor: zoom-out; z-index: 10; }
+  #zoom img { max-width: 95vw; max-height: 95vh; }
+  #voicebar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 8px 12px; background: #1d1a28; border-radius: 12px; margin-bottom: 8px; font-size: 14px; }
+  #voicebar button { padding: 8px 12px; font-size: 14px; }
+  #voicebar .alt { background: #3a3550; }
+  #voicebar .leave { background: #d94b64; }
+  #voicebar .watch { background: #2f9e6e; }
   #screen { background: #000; border-radius: 12px; margin-bottom: 8px; overflow: hidden; position: relative; }
   #screen video { display: block; width: 100%; max-height: 50dvh; object-fit: contain; }
   #screen button { position: absolute; top: 8px; right: 8px; padding: 6px 12px; font-size: 13px; background: rgba(0,0,0,.6); }
@@ -294,10 +320,10 @@ const PAGE = `<!DOCTYPE html>
     <button id="vleave" class="leave" hidden>Leave voice</button>
     <button id="sshare" class="alt">🖥 Share screen</button>
     <button id="sstop" class="leave" hidden>Stop sharing</button>
-    <button id="swatch" class="watch" hidden>Watch</button>
+    <span id="watchbtns"></span>
     <div id="voicenames"></div>
   </div>
-  <div id="screen" hidden><video id="screenVideo" autoplay playsinline controls></video><button id="swatchStop">Stop watching</button></div>
+  <div id="screens"></div>
   <div id="audios" hidden></div>
   <div id="list"></div>
   <div class="error" id="chatError"></div>
@@ -313,7 +339,7 @@ const PAGE = `<!DOCTYPE html>
 <div id="zoom" hidden><img alt=""></div>
 <script>
   const $ = id => document.getElementById(id);
-  let joinAvatar = null, myAvatar = null, token, me, myId, stream, voice = null, voiceUsers = [], share = null, sharing = null, watching = null;
+  let joinAvatar = null, myAvatar = null, token, me, myId, stream, voice = null, voiceUsers = [], share = [], sharing = null, watching = new Map();
 
   async function post(path, body) {
     try {
@@ -376,7 +402,7 @@ const PAGE = `<!DOCTYPE html>
     if (atBottom || m.name === me) list.scrollTop = list.scrollHeight;
   }
   function kick(msg) {
-    stopVoice(); stopShare(); stopWatching();
+    stopVoice(); stopShare(); stopAllWatching();
     stream?.close();
     $("chat").hidden = true;
     $("join").hidden = false;
@@ -413,7 +439,7 @@ const PAGE = `<!DOCTYPE html>
     stream.addEventListener("online", e => $("online").textContent = "● " + e.data + " online");
     stream.addEventListener("voice", e => { voiceUsers = JSON.parse(e.data); renderVoice(); });
     stream.addEventListener("signal", e => onSignal(JSON.parse(e.data)));
-    stream.addEventListener("share", e => { share = JSON.parse(e.data); renderShare(); });
+    stream.addEventListener("share", e => { share = JSON.parse(e.data) || []; renderShare(); });
     stream.addEventListener("sharesig", e => onShareSig(JSON.parse(e.data)));
     stream.onerror = () => { if (stream.readyState === 2) kick("You got disconnected. Pick your name again."); };
   };
@@ -582,24 +608,29 @@ const PAGE = `<!DOCTYPE html>
     if (f) { e.preventDefault(); pickImage(f); }
   });
 
-  // ---- Screen sharing: the sharer sends video straight to each viewer ----
+  // ---- Screen sharing: each sharer sends video straight to each viewer ----
+  // Messages are tagged r:"s" (from a sharer) or r:"v" (from a viewer), because
+  // two people can be sharing to and watching each other at once.
   const MAX_VIEWERS = 6;
-  const shareSig = (to, data) => post("/share/signal", { token, to, data });
+  const shareSig = (to, data, r) => post("/share/signal", { token, to, data: { ...data, r } });
 
   function renderShare() {
-    if (watching && (!share || share.id !== watching.id)) stopWatching(true);
-    const mine = !!sharing, other = share && share.id !== myId;
+    for (const id of [...watching.keys()]) if (!share.some(s => s.id === id)) stopWatching(id, true);
+    const mine = !!sharing;
     $("sshare").hidden = mine || !navigator.mediaDevices?.getDisplayMedia;
-    $("sshare").disabled = !!other;
     $("sstop").hidden = !mine;
-    $("swatch").hidden = !other || !!watching;
-    $("swatch").textContent = other ? "Watch " + share.name + "'s screen" : "Watch";
-    $("screen").hidden = !watching;
+    $("watchbtns").replaceChildren(...share.filter(s => s.id !== myId && !watching.has(s.id)).map(s => {
+      const b = document.createElement("button");
+      b.className = "watch";
+      b.textContent = "Watch " + s.name + "'s screen";
+      b.onclick = () => watch(s);
+      return b;
+    }));
   }
   function makeViewerPc(id) {
     const pc = new RTCPeerConnection(ICE);
     const v = { pc, queue: [] };
-    pc.onicecandidate = e => { if (e.candidate) shareSig(id, { candidate: e.candidate }); };
+    pc.onicecandidate = e => { if (e.candidate) shareSig(id, { candidate: e.candidate }, "s"); };
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === "failed" || pc.connectionState === "closed") dropViewer(id);
     };
@@ -635,34 +666,43 @@ const PAGE = `<!DOCTYPE html>
     post("/share/stop", { token });
     renderShare();
   }
-  function watch() {
-    if (watching || !share || share.id === myId) return;
-    const id = share.id, pc = new RTCPeerConnection(ICE);
-    watching = { id, pc, queue: [] };
-    pc.onicecandidate = e => { if (e.candidate) shareSig(id, { candidate: e.candidate }); };
+  function watch(s) {
+    if (watching.has(s.id) || s.id === myId) return;
+    const id = s.id, pc = new RTCPeerConnection(ICE);
+    const tile = document.createElement("div"), video = document.createElement("video");
+    const label = document.createElement("span"), x = document.createElement("button");
+    tile.className = "screen"; label.className = "slabel";
+    video.autoplay = true; video.playsInline = true; video.controls = true;
+    label.textContent = s.name + "'s screen";
+    x.textContent = "Stop watching"; x.onclick = () => stopWatching(id);
+    tile.append(video, label, x);
+    $("screens").append(tile);
+    watching.set(id, { pc, queue: [], tile });
+    pc.onicecandidate = e => { if (e.candidate) shareSig(id, { candidate: e.candidate }, "v"); };
     pc.ontrack = e => {
-      const v = $("screenVideo");
-      if (!v.srcObject) v.srcObject = e.streams[0];
-      v.play().catch(() => {});
+      if (!video.srcObject) video.srcObject = e.streams[0];
+      video.play().catch(() => {});
     };
-    pc.onconnectionstatechange = () => { if (pc.connectionState === "failed") $("chatError").textContent = "Couldn't connect to the screen share (strict network?)."; };
-    shareSig(id, { watch: true });
+    pc.onconnectionstatechange = () => { if (pc.connectionState === "failed") $("chatError").textContent = "Couldn't connect to " + s.name + "'s screen (strict network?)."; };
+    shareSig(id, { watch: true }, "v");
     renderShare();
   }
-  function stopWatching(fromServer) {
-    if (!watching) return;
-    if (!fromServer) shareSig(watching.id, { stop: true });
-    watching.pc.close();
-    watching = null;
-    $("screenVideo").srcObject = null;
+  function stopWatching(id, fromServer) {
+    const w = watching.get(id);
+    if (!w) return;
+    if (!fromServer) shareSig(id, { stop: true }, "v");
+    w.pc.close();
+    w.tile.remove();
+    watching.delete(id);
     renderShare();
   }
+  function stopAllWatching() { for (const id of [...watching.keys()]) stopWatching(id); }
   async function onShareSig(m) {
     const d = m.data;
     try {
-      if (sharing) {                                   // I'm the sharer; m.from is a viewer
+      if (d.r === "v" && sharing) {                     // a viewer is talking to me, the sharer
         if (d.watch) {
-          if (sharing.viewers.size >= MAX_VIEWERS) return shareSig(m.from, { full: true });
+          if (sharing.viewers.size >= MAX_VIEWERS) return shareSig(m.from, { full: true }, "s");
           dropViewer(m.from);
           const v = makeViewerPc(m.from);
           sharing.stream.getTracks().forEach(t => v.pc.addTrack(t, sharing.stream));
@@ -672,7 +712,7 @@ const PAGE = `<!DOCTYPE html>
             const p = s.getParameters();
             if (p.encodings?.length) { p.encodings[0].maxBitrate = 2500000; s.setParameters(p).catch(() => {}); }
           }
-          shareSig(m.from, { sdp: v.pc.localDescription });
+          shareSig(m.from, { sdp: v.pc.localDescription }, "s");
         } else if (d.stop) dropViewer(m.from);
         else {
           const v = sharing.viewers.get(m.from);
@@ -684,23 +724,22 @@ const PAGE = `<!DOCTYPE html>
             if (v.pc.remoteDescription) await v.pc.addIceCandidate(d.candidate); else v.queue.push(d.candidate);
           }
         }
-      } else if (watching && m.from === watching.id) {  // I'm a viewer
-        if (d.full) { $("chatError").textContent = "That screen share is full right now."; stopWatching(true); }
+      } else if (d.r === "s" && watching.has(m.from)) {  // a sharer is talking to me, the viewer
+        const w = watching.get(m.from);
+        if (d.full) { $("chatError").textContent = "That screen share is full right now."; stopWatching(m.from, true); }
         else if (d.sdp) {
-          await watching.pc.setRemoteDescription(d.sdp);
-          for (const c of watching.queue.splice(0)) await watching.pc.addIceCandidate(c);
-          await watching.pc.setLocalDescription(await watching.pc.createAnswer());
-          shareSig(m.from, { sdp: watching.pc.localDescription });
+          await w.pc.setRemoteDescription(d.sdp);
+          for (const c of w.queue.splice(0)) await w.pc.addIceCandidate(c);
+          await w.pc.setLocalDescription(await w.pc.createAnswer());
+          shareSig(m.from, { sdp: w.pc.localDescription }, "v");
         } else if (d.candidate) {
-          if (watching.pc.remoteDescription) await watching.pc.addIceCandidate(d.candidate); else watching.queue.push(d.candidate);
+          if (w.pc.remoteDescription) await w.pc.addIceCandidate(d.candidate); else w.queue.push(d.candidate);
         }
       }
     } catch (err) { console.warn(err); }
   }
   $("sshare").onclick = startShare;
   $("sstop").onclick = stopShare;
-  $("swatch").onclick = watch;
-  $("swatchStop").onclick = () => stopWatching();
   renderShare();
 
   $("send").onsubmit = async e => {
